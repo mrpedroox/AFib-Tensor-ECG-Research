@@ -1,0 +1,62 @@
+# ======================================================
+# Ambiente virtual Python
+# ======================================================
+.venv/
+venv/
+env/
+
+# ======================================================
+# Cache e artefatos do Python
+# ======================================================
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# ======================================================
+# Base de dados CODE-15% (~8,5 GB) - NAO versionar
+# Mantém apenas a documentação do dataset (.md)
+# ======================================================
+exames/*
+!exames/CODE-15_dataset.md
+!exames/.gitkeep
+
+# ======================================================
+# Resultados gerados pelo pipeline (grandes e reprodutíveis)
+# ======================================================
+versao_cpu_linux/pipeline_resultados/
+pipeline_resultados/
+
+# Formatos de dados pesados em qualquer pasta
+*.hdf5
+*.h5
+*.npz
+*.npy
+*.parquet
+*.pkl
+*.joblib
+
+# ======================================================
+# Referências bibliográficas (PDFs com direitos autorais)
+# ======================================================
+referencias/*.pdf
+scripts-windows-vic/*.pdf
+
+# ======================================================
+# Arquivos de editor / sistema operacional
+# ======================================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# ======================================================
+# Logs e temporários
+# ======================================================
+*.log
+tmp/
+temp/
