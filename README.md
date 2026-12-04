@@ -1,54 +1,54 @@
 # AFib-Tensor-ECG
-
+ 
 ### Detecção de Fibrilação Atrial a partir de ECG usando SVD e Decomposição Tensorial (Hankel-BTD) com Batimentos Representativos
-
+ 
 ![Python](https://img.shields.io/badge/Python-3.12-blue)
-![Plataforma](https://img.shields.io/badge/Plataforma-Linux%20(CPU)-lightgrey)
+![Plataforma](https://img.shields.io/badge/Plataforma-Linux%20CPU-lightgrey)
 ![Base de dados](https://img.shields.io/badge/Dataset-CODE--15%25-green)
 ![Status](https://img.shields.io/badge/Status-em%20desenvolvimento-yellow)
-
+ 
 ---
-
+ 
 ## Sobre o projeto
-
-A **Fibrilação Atrial (FA)** é a arritmia cardíaca sustentada mais comum na prática clínica e uma das principais causas de AVC. Este projeto investiga a **detecção automática de FA** em exames curtos de ECG (~7 a 10 s) combinando **Aprendizado de Máquina clássico** com **Álgebra Linear e Multilinear** (decomposições matriciais e tensoriais).
-
-O repositório implementa um **pipeline experimental completo** de engenharia de atributos, estudo de ablação e *benchmarking* sobre a base clínica brasileira **CODE-15%**, usando 10.000 exames selecionados (prevalência realista de FA de ~9,7%, razão ~9,3:1). O objetivo é responder a três perguntas:
-
+ 
+A **Fibrilação Atrial (FA)** é a arritmia cardíaca sustentada mais comum na prática clínica e uma das principais causas de AVC. Este projeto investiga a **detecção automática de FA** em exames curtos de ECG (≈ 7 a 10 s) combinando **Aprendizado de Máquina clássico** com **Álgebra Linear e Multilinear** (decomposições matriciais e tensoriais).
+ 
+O repositório implementa um **pipeline experimental completo** de engenharia de atributos, estudo de ablação e *benchmarking* sobre a base clínica brasileira **CODE-15%**, usando 10.000 exames selecionados (prevalência realista de FA de ≈ 9,7%, razão ≈ 9,3:1). O objetivo é responder a três perguntas:
+ 
 1. Os metadados de convergência de uma decomposição tensorial (BTD) conseguem detectar FA em uma base hospitalar real, ruidosa e desbalanceada?
 2. Comprimir vários batimentos em um único **batimento representativo** via SVD antes da BTD mantém (ou melhora) o desempenho reduzindo o custo computacional?
 3. **Estudo de ablação:** é realmente necessário usar a BTD iterativa, ou os atributos extraídos apenas por SVD já entregam o mesmo poder preditivo por uma fração do custo?
-
+ 
 ### Linhagem científica
-
+ 
 O trabalho dá continuidade a pesquisas do grupo da **Universidade Federal do Ceará (UFC, Campus Sobral)**: Oliveira (2020), Geirnaert et al. (2018), Cardoso (2024), Braz (2025) e Silvan (2026). Este projeto unifica e compara os três paradigmas em condições justas e sem vazamento de dados.
-
+ 
 ---
-
+ 
 ## A ideia central
-
+ 
 Na FA ocorrem duas alterações simultâneas no ECG:
-
+ 
 - **Ritmo:** os intervalos R-R (RRIs) tornam-se "irregularmente irregulares".
 - **Morfologia:** a onda P desaparece e surgem ondas fibrilatórias (ondas *f*, 3–9 Hz).
-
+ 
 Usar apenas RRIs gera falsos positivos, pois outras arritmias também tornam o ritmo irregular. Por isso o projeto combina **ritmo + morfologia**.
-
+ 
 Na abordagem Hankel-BTD, o sinal é mapeado em um tensor de Hankel e decomposto por um otimizador não linear iterativo. Os **atributos de ML são as próprias métricas de convergência** do otimizador (`iter`, `fval`, `relfval`, `relstep`, `delta`, `rho`, `relerr` e as trajetórias de `fval`/`delta` nas primeiras 150 iterações), já que a decomposição tende a ser bem-posta em FA e mal-posta em não-FA.
-
+ 
 ## Métodos comparados
-
+ 
 | Método | Nome | O que faz antes do classificador |
 | :--- | :--- | :--- |
 | **A** | **SVD Puro local** (baseline matricial) | Extrai atributos por exame via SVD dos 6 batimentos alinhados (`eigh` na matriz de Gram `6×6`), batimento representativo $\mathbf{x}_r$ (`233` amostras), espectro singular (`h`), morfologia de $\mathbf{x}_r$ (`i_morph`/`i_raw`) e cancelamento ventricular ASVC + índices atriais (`l`). *(`j_hankel_svd` desativado por padrão.)* |
-| **Geirnaert (2018)** | **Subespaço Populacional SVD / MLSVD + HRV** | Implementado em [`versao_cpu_linux/geirnaert_svd_mlsvd.py`](versao_cpu_linux/geirnaert_svd_mlsvd.py): constrói no treino a matriz $\mathbf{D}_{\text{model}}$ (Eq. 1 para `K=1`) ou tensor MLSVD $\mathcal{D}_{\text{model}}$ (Eq. 2 para `K>1`), seleciona o posto truncado $r^* \in [2, 30]$ por CV, projeta exames inéditos em $\mathbf{c}_{\text{rec}}$ / $\tilde{\mathbf{c}}_{\text{rec}}$, calcula *scores* de similaridade nos $W=15$ vizinhos por classe (mascarando `patient_id`) e combina com HRV + Distância de Toeplitz. |
-| **B** | **Hankel-BTD direto** *(Fase 4, planejado)* | Tensor de Hankel sobre a janela contínua de 5 RRIs (~1.600 amostras) e extração dos indicadores de convergência. |
-| **C** | **SVD + Hankel-BTD** *(Fase 4, planejado)* | Comprime os 6 batimentos em 1 batimento representativo (`233` amostras) via SVD e aplica a Hankel-BTD (tensor ~116×118). Modos *Fiel* e *Rápido*. |
-
+| **Geirnaert (2018)** | **Subespaço Populacional SVD / MLSVD + HRV** | Implementado em [`versao_cpu_linux/geirnaert_svd_mlsvd.py`](versao_cpu_linux/geirnaert_svd_mlsvd.py): constrói no treino a matriz $\mathbf{D}_{\text{model}}$ (Eq. 1 para `K=1`) ou tensor MLSVD $\mathcal{D}_{\text{model}}$ (Eq. 2 para `K>1`), seleciona o posto truncado $r^{\ast} \in [2, 30]$ por CV, projeta exames inéditos em $\mathbf{c}_{\text{rec}}$ / $\tilde{\mathbf{c}}_{\text{rec}}$, calcula *scores* de similaridade nos $W=15$ vizinhos por classe (mascarando `patient_id`) e combina com HRV + Distância de Toeplitz. |
+| **B** | **Hankel-BTD direto** *(Fase 4, planejado)* | Tensor de Hankel sobre a janela contínua de 5 RRIs (≈ 1.600 amostras) e extração dos indicadores de convergência. |
+| **C** | **SVD + Hankel-BTD** *(Fase 4, planejado)* | Comprime os 6 batimentos em 1 batimento representativo (`233` amostras) via SVD e aplica a Hankel-BTD (tensor ≈ 116×118). Modos *Fiel* e *Rápido*. |
+ 
 ---
-
+ 
 ## Pipeline
-
+ 
 ```mermaid
 flowchart TD
     DB["CODE-15% (exams.csv + HDF5)"] --> F1["Fase 1: leitura_dados.py<br/>Seleção de 10.000 exames, split 70/15/15 por paciente + piloto"]
@@ -61,39 +61,39 @@ flowchart TD
     F4C --> F5
     F5 --> F6["Fase 6: fase6_classificacao.py<br/>9 classificadores, K-Fold + GridSearchCV, calibração τ* na Validação e Teste"]
 ```
-
+ 
 | Fase | Script | Descrição |
 | :--- | :--- | :--- |
 | 1 | `leitura_dados.py` | Auditoria da base, amostragem de 10.000 exames em derivação configurável (padrão `DII`, `K=1`), split 3 vias `70/15/15` (treino/validação/teste) por `patient_id` (`StratifiedGroupKFold`) e subconjunto piloto interno ao treino. |
 | 2 | `preprocessamento.py` | Remoção de *zero-padding*, filtro Chebyshev II de fase zero (padrão fixo em `0,5–40,0 Hz` com auditoria do piloto), detector Pan-Tompkins e seleção da janela de 5 RRIs (6 picos R). |
-| 3 | `_svd_metodo_a.py` | Benchmarks de SVD (`eigh` Gram `6×6` com speedup de ~13,5×), ensaio piloto e extração dos atributos do Método A (`h`, `i_morph`, `i_raw`, `l` / ASVC) com janela fixa padrão de `233` amostras (`[-250 ms, +330 ms]`). |
+| 3 | `_svd_metodo_a.py` | Benchmarks de SVD (`eigh` Gram `6×6` com speedup de ≈ 13,5×), ensaio piloto e extração dos atributos do Método A (`h`, `i_morph`, `i_raw`, `l` / ASVC) com janela fixa padrão de `233` amostras (`[-250 ms, +330 ms]`). |
 | 4 | *(Hankel-BTD)* | Geração dos bancos dos Métodos B e C. **Scripts ainda não incluídos neste repositório.** |
-| 5 | `fase5_atributos_analise.py` + `geirnaert_svd_mlsvd.py` | Seleção do posto truncado $r^*$ via CV no treino, montagem das **19 configurações** (Ritmo, Método A e Geirnaert 2018) e análises estatísticas (Mann-Whitney, Pearson, importância via XGBoost 10-fold). |
-| 6 | `fase6_classificacao.py` | Classificação supervisionada com **9 modelos**, validação cruzada por paciente (Regime 1), `GridSearchCV` (Regime 2), reajuste de $\mathbf{D}_{\text{model}}$ dentro de cada dobra (`GeirnaertFoldFeatureExtractor`), calibração do limiar $\tau^*$ na Validação e avaliação final no Teste isolado. |
-
+| 5 | `fase5_atributos_analise.py` + `geirnaert_svd_mlsvd.py` | Seleção do posto truncado $r^{\ast}$ via CV no treino, montagem das **19 configurações** (Ritmo, Método A e Geirnaert 2018) e análises estatísticas (Mann-Whitney, Pearson, importância via XGBoost 10-fold). |
+| 6 | `fase6_classificacao.py` | Classificação supervisionada com **9 modelos**, validação cruzada por paciente (Regime 1), `GridSearchCV` (Regime 2), reajuste de $\mathbf{D}_{\text{model}}$ dentro de cada dobra (`GeirnaertFoldFeatureExtractor`), calibração do limiar $\tau^{\ast}$ na Validação e avaliação final no Teste isolado. |
+ 
 ### Classificadores avaliados
-
+ 
 `SVM` (linear e RBF), `RandomForest`, `ExtraTrees`, `GradientBoosting`, `XGBoost`, `LightGBM`, `KNN`, `LogisticRegression` e `NaiveBayes`, todos com ponderação balanceada de classes.
-
-**Métricas:** matriz de confusão, F1, AUC-PR, AUC-ROC, MCC, Kappa, sensibilidade, especificidade, VPP, VPN, acurácia (balanceada), métricas calibradas em $\tau^*$ e custo computacional ponta a ponta.
-
+ 
+**Métricas:** matriz de confusão, F1, AUC-PR, AUC-ROC, MCC, Kappa, sensibilidade, especificidade, VPP, VPN, acurácia (balanceada), métricas calibradas em $\tau^{\ast}$ e custo computacional ponta a ponta.
+ 
 ---
-
+ 
 ## Boas práticas adotadas
-
+ 
 - **Zero vazamento de dados:** nenhum `patient_id` cruza treino, validação, piloto e teste (`treino∩val = 0`, `treino∩teste = 0`, `val∩teste = 0`); normalização, pesos de classe, subespaço $\mathbf{D}_{\text{model}}$ (`GeirnaertFoldFeatureExtractor`) e similaridade ($W=15$, mascarando o mesmo paciente) são ajustados estritamente dentro de cada dobra de treino.
-- **Protocolo 3 vias + CV robusta:** `70%` treino / `15%` validação / `15%` teste agrupados por paciente, com `StratifiedGroupKFold` (5 dobras) interno ao treino e seleção de modelos/limiar $\tau^*$ feita exclusivamente na validação.
+- **Protocolo 3 vias + CV robusta:** `70%` treino / `15%` validação / `15%` teste agrupados por paciente, com `StratifiedGroupKFold` (5 dobras) interno ao treino e seleção de modelos/limiar $\tau^{\ast}$ feita exclusivamente na validação.
 - **Regime 1 e Regime 2:** Regime 1 avalia todos os 9 classificadores × 19 configurações (`171` modelos); Regime 2 aplica `GridSearchCV` completo nas melhores configurações selecionadas sem tocar no teste.
 - **Versão 100% CPU:** execução multi-core em Linux, sem GPU NVIDIA ou CUDA, com monitoramento de RAM.
-
+ 
 ---
-
+ 
 ## Resultados experimentais e como foram implementados
-
+ 
 Até o momento foram realizadas **três baterias experimentais completas** sobre `10.000` exames da base CODE-15% (100% CPU Linux, AMD Ryzen 7 7730U, 16 threads), documentadas nos relatórios em [`logs_e_relatorios/`](logs_e_relatorios/).
-
+ 
 ### 1. Evolução das implementações
-
+ 
 1. **Rodada 1 — Baseline `2 Derivações (DII + V1)` com SVD de Hankel (`80/20`, 8 classificadores):**
    - Implementou a migração completa dos scripts GPU Windows para Linux 100% CPU (`versao_cpu_linux/`), validando Fases `1 → 2 → 3 → 5 → 6` com `14` configurações (`112` modelos) e provando o ganho de combinar ritmo + morfologia SVD/ASVC.
 2. **Rodada 2 — Canal Único `DII (K=1)` + Geirnaert et al. (2018) + `SVM` + `GridSearchCV` (`80/20`, 9 classificadores):**
@@ -106,12 +106,12 @@ Até o momento foram realizadas **três baterias experimentais completas** sobre
    - **Split 3 vias por `patient_id`:** implementado `_melhor_split_3vias_group_stratified` em [`leitura_dados.py`](versao_cpu_linux/leitura_dados.py) (`6.826` treino / `1.455` validação / `1.456` teste válidos pós-Fase 2, `0` sobreposição de pacientes), com seleção de modelos estritamente pela validação (`auto_top`) e `GridSearchCV` em todos os 9 classificadores (`225` modelos: `171` R1 + `54` R2).
    - **Ajustes implementados após o diagnóstico da rodada `70/15/15`:**
      - `FORCAR_BANDA_FILTRO = "cheby2_0.5_40"` em [`preprocessamento.py`](versao_cpu_linux/preprocessamento.py) (evita ruído `40–60 Hz` selecionado por variação amostral do piloto);
-     - `FORCAR_WIN_MODE = "fixa"` (`233` amostras) em [`_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py) (evita distorção temporal da onda P causada pela janela adaptativa, que inflou o posto de $r^*=12$ para $r^*=18$);
-     - `ENABLE_THRESHOLD_CALIBRATION_VAL = True` em [`fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py) (calibra $\tau^* \in [0,05; 0,95]$ estritamente na validação, corrigindo subcalibração sob `class_weight='balanced'` sem vazamento no teste).
+     - `FORCAR_WIN_MODE = "fixa"` (`233` amostras) em [`_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py) (evita distorção temporal da onda P causada pela janela adaptativa, que inflou o posto de $r^{\ast}=12$ para $r^{\ast}=18$);
+     - `ENABLE_THRESHOLD_CALIBRATION_VAL = True` em [`fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py) (calibra $\tau^{\ast} \in [0{,}05;\ 0{,}95]$ estritamente na validação, corrigindo subcalibração sob `class_weight='balanced'` sem vazamento no teste).
    - *Relatório completo:* [`logs_e_relatorios/RELATORIO_EXECUCAO_70_15_15.md`](logs_e_relatorios/RELATORIO_EXECUCAO_70_15_15.md).
-
+ 
 ### 2. Comparativo consolidado das três rodadas (Conjunto de Teste isolado)
-
+ 
 | Rodada / Protocolo | Derivações | Melhor Config (`Nº Atrib.`) | Melhor Modelo | F1 Teste | AUC-PR | AUC-ROC | Sensib. | Especif. | FPs em ECG Normal | Tempo Fases 2+3 |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
 | **1. `80/20`** *(c/ Hankel)* | `DII + V1` (`K=2`) | `k_rri_svd_all_compact` (135) | XGBoost (R1) | **0,8148** | 0,8583 | 0,9763 | 76,88% | **98,75%** | 1 / 698 (`0,14%`) | 281,04 s |
@@ -120,21 +120,21 @@ Até o momento foram realizadas **três baterias experimentais completas** sobre
 | **3. `70/15/15`** *(corte `0,50`)* | **`DII` (`K=1`)** | `svd_all_compact` (37, Mét. A) | XGBoost (R2) | **0,7758** | 0,8182 | 0,9672 | 77,86% | 97,57% | 4 / 524 (`0,76%`) | **17,54 s** |
 | **3. `70/15/15`** *(eleito Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | LightGBM (R2) | 0,7643 *(Val 0,7845)* | **0,8222** | **0,9699** | 76,43% | 97,49% | 3 / 524 (`0,57%`) | **17,54 s** |
 | **3. `70/15/15`** *(corte `0,50`)* | **`DII` (`K=1`)** | `g4_hrv_c_rec` (30, Geirnaert) | SVM RBF (R2) | 0,7714 | 0,7739 | 0,9522 | 77,14% | 97,57% | **2 / 524 (`0,38%`)** | **17,54 s** |
-| **3. `70/15/15`** *(c/ $\tau^*$ Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | **SVM (R1, $\tau^*=0,560$)** | **0,7785** *(+4,01 p.p.)* | — | — | **82,86%** | 96,81% | — | **17,54 s** |
-
+| **3. `70/15/15`** *(c/ $\tau^{\ast}$ Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | **SVM (R1, $\tau^{\ast}=0{,}560$)** | **0,7785** *(+4,01 p.p.)* | — | — | **82,86%** | 96,81% | — | **17,54 s** |
+ 
 ### 3. Principais achados clínicos, estatísticos e de ablação
-
-- **Canal único (`DII`) competitivo com 2 derivações (`DII + V1`):** na rodada `80/20`, operar apenas em `DII` com Geirnaert (`g4_hrv_c_rec`, `24` atributos, $r^*=12$) **superou `DII + V1` em AUC-PR (`0,8819` vs. `0,8583`), AUC-ROC (`0,9807` vs. `0,9763`) e Sensibilidade (`81,62%` vs. `76,88%`)**, ficando a apenas `-1,59 p.p.` no F1 máximo com **`18,6×` menos tempo de extração** e **`3,2×` a `5,6×` menos atributos**.
+ 
+- **Canal único (`DII`) competitivo com 2 derivações (`DII + V1`):** na rodada `80/20`, operar apenas em `DII` com Geirnaert (`g4_hrv_c_rec`, `24` atributos, $r^{\ast}=12$) **superou `DII + V1` em AUC-PR (`0,8819` vs. `0,8583`), AUC-ROC (`0,9807` vs. `0,9763`) e Sensibilidade (`81,62%` vs. `76,88%`)**, ficando a apenas `-1,59 p.p.` no F1 máximo com **`18,6×` menos tempo de extração** e **`3,2×` a `5,6×` menos atributos**.
 - **Eliminação drástica de falsos positivos (Ritmo + Morfologia vs. Só Ritmo):**
   - Na rodada `80/20` (`DII`), `a_rri5` isolado gerou `78` FPs em `1.758` negativos (`F1 = 0,6717`). Adicionar morfologia SVD (`k_rri_svd_all_compact`, LightGBM R2) derrubou os FPs para **`28` (`-64,1%`)**, com **`0/698` FPs em ECGs normais (`100%` de especificidade)** e redução de **`80%`** na confusão com outras 5 arritmias/bloqueios (`15 → 3`).
   - Na rodada `70/15/15`, `g4_hrv_c_rec` + `SVM RBF` e `svd_all_compact` + `XGBoost` reduziram os FPs totais de `68–80` (só ritmo/HRV) para **`32`** (`-53%` a `-60%`), com apenas `2/524` FPs em ECGs normais (`99,62%`) no SVM.
-- **Validação fisiológica (Mann-Whitney no treino):** os atributos de maior tamanho de efeito *rank-biserial* ($|r_{\text{rb}}|$) confirmam os dois mecanismos da FA — irregularidade de ritmo (`hrv_Cov_dRR` $+0,830$, `hrv_RMSSD_s` $+0,801$, `hrv_toeplitz_dist_s` $+0,780$) e atividade atrial/supressão da onda P (`geirnaert_sim_diff_FA_NaoFA` $+0,855$ a $+0,887$, `DII_asvc_res_aa_band_ratio` $+0,775$, queda de `52%–57%` na energia pré-QRS da onda P em `DII` e deslocamento da frequência dominante atrial para `~5,1–5,5 Hz`).
-- **Impacto da calibração de limiar $\tau^*$ na Validação (`70/15/15`, sem vazamento):** apenas ajustando $\tau^*$ sobre `fase6_predicoes_validacao.npz`, modelos R1 (sem `GridSearchCV`) ganharam **`+10,71 p.p.`** (`ExtraTrees`: `0,6667 → 0,7737`), **`+6,87 p.p.`** (`GradientBoosting`: `0,7055 → 0,7742`) e **`+4,01 p.p.`** (`SVM`: `0,7385 → 0,7785`), empatando ou superando o melhor `GridSearchCV` com corte fixo em `0,50`.
-
+- **Validação fisiológica (Mann-Whitney no treino):** os atributos de maior tamanho de efeito *rank-biserial* ($\lvert r_{\text{rb}} \rvert$) confirmam os dois mecanismos da FA — irregularidade de ritmo (`hrv_Cov_dRR` $+0{,}830$, `hrv_RMSSD_s` $+0{,}801$, `hrv_toeplitz_dist_s` $+0{,}780$) e atividade atrial/supressão da onda P (`geirnaert_sim_diff_FA_NaoFA` $+0{,}855$ a $+0{,}887$, `DII_asvc_res_aa_band_ratio` $+0{,}775$, queda de `52%–57%` na energia pré-QRS da onda P em `DII` e deslocamento da frequência dominante atrial para `≈ 5,1–5,5 Hz`).
+- **Impacto da calibração de limiar $\tau^{\ast}$ na Validação (`70/15/15`, sem vazamento):** apenas ajustando $\tau^{\ast}$ sobre `fase6_predicoes_validacao.npz`, modelos R1 (sem `GridSearchCV`) ganharam **`+10,71 p.p.`** (`ExtraTrees`: `0,6667 → 0,7737`), **`+6,87 p.p.`** (`GradientBoosting`: `0,7055 → 0,7742`) e **`+4,01 p.p.`** (`SVM`: `0,7385 → 0,7785`), empatando ou superando o melhor `GridSearchCV` com corte fixo em `0,50`.
+ 
 ---
-
+ 
 ## Estrutura do repositório
-
+ 
 ```text
 .
 ├── exames/                       # Base de entrada (não versionada; ver "Base de dados")
@@ -170,24 +170,24 @@ Até o momento foram realizadas **três baterias experimentais completas** sobre
 │   └── Apresentacao_Novos_Resultados_DII_SVD_Geirnaert.pptx
 └── requirements.txt              # Dependências da versão original (GPU)
 ```
-
+ 
 > A pasta `exames/` e os resultados em `pipeline_resultados/` não são versionados (ver `.gitignore`).
-
+ 
 ## Como executar (Linux, CPU)
-
+ 
 **Requisitos:** Python 3.12 (os scripts em `scripts-windows-vic/` exigem GPU NVIDIA e não são usados aqui), `torch`, `numpy`, `scipy`, `scikit-learn`, `xgboost`, `lightgbm`, `h5py`, `pandas`, `pyarrow`.
-
+ 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r versao_cpu_linux/requirements.txt
-
+ 
 # Pipeline completo
 ./versao_cpu_linux/executar_pipeline.sh
 ```
-
+ 
 Ou fase por fase:
-
+ 
 ```bash
 cd versao_cpu_linux
 python leitura_dados.py            # Fase 1
@@ -196,42 +196,42 @@ python _svd_metodo_a.py            # Fase 3
 python fase5_atributos_analise.py  # Fase 5
 python fase6_classificacao.py      # Fase 6
 ```
-
+ 
 **Personalização:**
-
+ 
 ```bash
 PESQUISA_LEADS="V1" ./versao_cpu_linux/executar_pipeline.sh      # outra derivação
 PESQUISA_LEADS="DII,V1" ./versao_cpu_linux/executar_pipeline.sh  # múltiplas derivações
 ```
-
+ 
 No topo de `fase6_classificacao.py` é possível ajustar `CV_FOLDS`, `ENABLE_GRID_SEARCH`, `GRID_SEARCH_CONFIG_MODE`, `GRID_SEARCH_CLASSIFIERS` e `PARAM_GRIDS`.
-
+ 
 Se os bancos HDF5 da Fase 4 estiverem em `pipeline_resultados/`, as Fases 5 e 6 avaliam as configurações BTD adicionais automaticamente; caso contrário, avaliam as **19 configurações** ativas de ritmo + Método A + Geirnaert (2018).
-
+ 
 ## Base de dados
-
-> **A base não está incluída no repositório** (~8,5 GB para as partes usadas). Baixe o CODE-15% (Zenodo) e coloque `exams.csv` e os arquivos `exams_part*.hdf5` na pasta `exames/`. O pipeline descobre automaticamente os `.hdf5` presentes, ignorando partes ausentes. Detalhes do formato em [`exames/CODE-15_dataset.md`](exames/CODE-15_dataset.md).
-
+ 
+> **A base não está incluída no repositório** (≈ 8,5 GB para as partes usadas). Baixe o CODE-15% (Zenodo) e coloque `exams.csv` e os arquivos `exams_part*.hdf5` na pasta `exames/`. O pipeline descobre automaticamente os `.hdf5` presentes, ignorando partes ausentes. Detalhes do formato em [`exames/CODE-15_dataset.md`](exames/CODE-15_dataset.md).
+ 
 Utiliza o **CODE-15%** (345.779 exames de 233.770 pacientes, ECGs de 12 derivações a 400 Hz, coletados pela Telehealth Network of Minas Gerais entre 2010 e 2016):
-
+ 
 > Ribeiro, A. H. et al. "Automatic Diagnosis of the 12-Lead ECG Using a Deep Neural Network." *Nature Communications* 11, 1760 (2020). https://doi.org/10.1038/s41467-020-15432-4
-
+ 
 ## Roadmap
-
+ 
 - [x] Pipeline Fases 1, 2, 3, 5 e 6 em Linux 100% CPU
 - [x] Execução real em 10.000 exames com `DII + V1` (`80/20`)
 - [x] Migração para canal único (`DII`), desativação de Hankel SVD e módulo fiel de Geirnaert et al. (2018) (`geirnaert_svd_mlsvd.py`)
 - [x] `StratifiedGroupKFold` + `GridSearchCV` nos 9 classificadores (com `SVM`) + split 3 vias `70/15/15` por paciente
-- [x] Fixação padrão de filtro (`0,5–40 Hz`), janela (`233` am.) e calibração de limiar $\tau^*$ na Validação
+- [x] Fixação padrão de filtro (`0,5–40 Hz`), janela (`233` am.) e calibração de limiar $\tau^{\ast}$ na Validação
 - [ ] Reexecutar o pipeline `70/15/15` completo em `DII` com os 3 ajustes pós-análise ativos
 - [ ] Avaliar MLSVD multi-derivação (`K=2`: `DII + V1`) via `geirnaert_svd_mlsvd.py`
 - [ ] **Fase 4:** implementar/importar Hankel-BTD (Métodos B e C) e comparar com SVD local e Geirnaert (2018)
-
+ 
 ## Referências principais
-
+ 
 - Geirnaert et al. (2018). *Tensor-based ECG Signal Processing.*
 - Oliveira (2020). Tese, UFC.
 - Cardoso (2024). Dissertação, UFC.
 - Braz (2025). TCC, UFC.
 - Silvan (2026). TCC, UFC.
-
+ 
