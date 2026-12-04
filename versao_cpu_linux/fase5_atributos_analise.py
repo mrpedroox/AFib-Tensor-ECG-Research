@@ -1,19 +1,29 @@
 # -*- coding: utf-8 -*-
 """
-FASE 5 (Versão Linux 100% CPU) — Montagem das Configurações de Atributos (a a l)
-e Análise Estatística em CPU Multi-Core
+FASE 5 (Versão Linux 100% CPU) — Construção do Modelo de Subespaço de Geirnaert et al. (2018),
+Montagem das Configurações de Atributos SVD / HRV e Análise Estatística Multi-Core
 
-Pesquisa: Detecção de Fibrilação Atrial a Partir de ECG Usando a Decomposição
-          Tensorial BTD com Batimentos Representativos
-
-Adaptação Linux / CPU:
-- Teste U de Mann-Whitney (com correção exata de empates), correlação de Pearson
-  e estatísticas de iterações executados em precisão dupla (float64) em CPU.
-- Importância de atributos via XGBoost nativo em CPU (device='cpu', tree_method='hist',
-  n_jobs=CPU_THREADS) com StratifiedGroupKFold por paciente.
-- Tolerância flexível aos bancos da Fase 4 (EXIGIR_TODOS_BANCOS_BTD = False por padrão):
-  se os HDF5 da Fase 4 já existirem, monta todas as 35 configurações; caso contrário,
-  emite aviso claro e processa integralmente Shared + Método A (SVD) sem travar.
+Foco atual da pesquisa:
+1. Conceitos do artigo Geirnaert et al. (2018) ("Tensor-based ECG Signal Processing Applied
+   to Atrial Fibrillation Detection"):
+   - Estimação automática do posto truncado r ∈ [2, 30] via StratifiedGroupKFold (por paciente)
+     estritamente dentro do conjunto de treino.
+   - Construção de D_model ≈ U_hat_time @ S_hat @ U_hat_recording^T (1 lead, Eq. 1) e caso geral
+     MLSVD D_model ≈ S_hat ·_1 U_hat_lead ·_2 U_hat_time ·_3 U_hat_recording com
+     B = (U_hat_time ⊗ U_hat_lead) @ S_hat_(3)^T (Eq. 2) APENAS no conjunto de treino (zero vazamento).
+   - Projeção de novas gravações: c_rec^(new) = S_hat^(-1) @ U_hat_time^T @ x_r^(new) (Subseção II-C)
+     e vec(X_r^(new)) ≈ B @ c_rec^(new) (Subseção III-D).
+   - Dois modos de representação morfológica (conforme solicitado):
+       (a) Vetores projetados diretos (`c_rec` e `c_tilde` normalizado com correção de sinal);
+       (b) Scores de similaridade ponderada por classe `f^(new)` sobre os W=15 melhores produtos
+           internos (Subseção II-C / IV-A), mascarando o mesmo patient_id no treino.
+   - Descritores clássicos de HRV da Tabela I + Distância de Toeplitz (Algoritmo 1).
+2. Comparação justa com os blocos locais de SVD por exame (`h`, `i_raw`, `i_morph`, `l`),
+   sem dependência nem avisos de bancos BTD (`ENABLE_BTD = False` por padrão).
+3. Análises estatísticas em precisão dupla (float64) em CPU:
+   - Teste U de Mann-Whitney (α = 1e-2) com tamanho de efeito rank-biserial;
+   - Importância de atributos via XGBoost CPU (10-fold StratifiedGroupKFold no treino);
+   - Matrizes de correlação de Pearson.
 """
 
 from __future__ import annotations
@@ -32,6 +42,16 @@ import xgboost as xgb
 from sklearn.model_selection import StratifiedGroupKFold
 
 from config_cpu import configurar_cpu, medir_ram_pico_mb, obter_diretorios
+from geirnaert_svd_mlsvd import (
+    DEFAULT_TOP_W,
+    GEIRNAERT_HRV7_NAMES,
+    ajustar_modelo_mlsvd,
+    ajustar_modelo_svd_1lead,
+    calcular_scores_similaridade_geirnaert,
+    estimar_posto_otimo_geirnaert_cv,
+    extrair_hrv_geirnaert_tabela1,
+    projetar_novas_gravacoes,
+)
 
 # =============================================================================
 # PARÂMETROS GERAIS DA FASE 5 (TODOS CENTRALIZADOS NO TOPO)
@@ -45,12 +65,18 @@ FASE4C_B_RAP_H5 = PIPE_DIR / "fase4c_btd_rapido" / "fase4c_btd_rapido_metodo_B.h
 FASE4C_C_RAP_H5 = PIPE_DIR / "fase4c_btd_rapido" / "fase4c_btd_rapido_metodo_C.hdf5"
 OUTPUT_DIR = PIPE_DIR / "fase5_atributos_estatistica"
 
-# Se True, interrompe caso algum arquivo HDF5 da Fase 4 (BTD) não exista.
-# Se False (padrão amigável), processa todos os bancos BTD encontrados e segue normalmente
-# com Shared + Método A caso a Fase 4 ainda não tenha sido gerada.
+# Foco atual: testar exclusivamente SVD (Geirnaert 2018 + blocos SVD locais).
+# Mude ENABLE_BTD para True no futuro caso deseje carregar os bancos HDF5 da Fase 4 (BTD).
+ENABLE_BTD = False
 EXIGIR_TODOS_BANCOS_BTD = False
 
-# Parâmetros estatísticos (Braz, Seção 6.1)
+# Parâmetros do subespaço SVD/MLSVD de Geirnaert et al. (2018)
+GEIRNAERT_R_MIN = 2
+GEIRNAERT_R_MAX = 30          # Intervalo [2, 30] avaliado por K-Fold CV no treino (Seção IV-A)
+GEIRNAERT_CV_FOLDS = 5        # StratifiedGroupKFold por patient_id para escolher r*
+GEIRNAERT_TOP_W = DEFAULT_TOP_W  # W = 15 vizinhos mais similares por classe (Seção IV-A)
+
+# Parâmetros estatísticos
 ALPHA_MANN_WHITNEY = 1e-2
 N_FOLDS_XGB_IMP = 10
 HIST_LEN = 150
@@ -61,10 +87,10 @@ XGB_N_ESTIMATORS = 150
 XGB_MAX_DEPTH = 6
 XGB_LR = 0.1
 
-# Ordem oficial dos 7 indicadores escalares BTD (Silvan Seção 3.4 / Braz Seção 5.3)
 BTD7_NAMES = ["iter", "relfval", "fval", "relstep", "delta", "rho", "relerr"]
 RRI5_NAMES = [f"rri_{i}" for i in range(1, 6)]
 HIST30_NAMES = [f"rri_hist_bin{i:02d}" for i in range(1, 31)]
+SIM3_NAMES = ["geirnaert_sim_f_NaoFA", "geirnaert_sim_f_FA", "geirnaert_sim_diff_FA_NaoFA"]
 
 HDF5_COMPRESSION = "lzf"
 
@@ -165,38 +191,6 @@ def correlacao_pearson_cpu(X: torch.Tensor, feature_names: List[str]) -> pd.Data
     return pd.DataFrame(corr.numpy(), index=feature_names, columns=feature_names)
 
 
-@torch.no_grad()
-def estatisticas_iteracoes_por_classe_cpu(
-    iter_vec: torch.Tensor, y: torch.Tensor, max_iter_teto: int, nome_banco: str
-) -> List[Dict]:
-    """Estatísticas descritivas detalhadas do número de iterações por classe em CPU."""
-    qs = torch.tensor([0.05, 0.25, 0.50, 0.75, 0.95], dtype=torch.float64)
-    rows = []
-    for classe_lbl, mask in [("FA", y == 1), ("Nao-FA", y == 0), ("Global", torch.ones_like(y, dtype=torch.bool))]:
-        v = iter_vec[mask].to(torch.float64)
-        if v.numel() == 0:
-            continue
-        qv = torch.quantile(v, qs).tolist()
-        pct_teto = 100.0 * float((v >= max_iter_teto).float().mean().item())
-        rows.append({
-            "banco_btd": nome_banco,
-            "classe": classe_lbl,
-            "n": int(v.numel()),
-            "media": round(float(v.mean().item()), 2),
-            "dp": round(float(v.std(unbiased=v.numel() > 1).item()), 2),
-            "min": int(v.min().item()),
-            "p05": round(qv[0], 1),
-            "q25": round(qv[1], 1),
-            "mediana": round(qv[2], 1),
-            "q75": round(qv[3], 1),
-            "iqr": round(qv[3] - qv[1], 1),
-            "p95": round(qv[4], 1),
-            "max": int(v.max().item()),
-            "pct_no_teto": round(pct_teto, 2),
-        })
-    return rows
-
-
 def importancia_xgboost_10fold_cpu(
     X_cpu: torch.Tensor,
     y_cpu: torch.Tensor,
@@ -281,42 +275,32 @@ def importancia_xgboost_10fold_cpu(
 
 
 # =============================================================================
-# CARREGAMENTO DE BANCOS BTD E MONTAGEM DAS CONFIGURAÇÕES (a) A (l)
+# CARREGAMENTO OPCIONAL DE BANCOS BTD (CASO ENABLE_BTD=True NO FUTURO)
 # =============================================================================
 
 def carregar_banco_btd_cpu(
     h5_path: Path, exam_id_ref: np.ndarray
 ) -> Tuple[Dict[str, torch.Tensor], Dict]:
-    """Lê um arquivo HDF5 de saída da BTD (4b/4c), valida alinhamento por exam_id e limpa NaN/Inf."""
     with h5py.File(h5_path, "r") as f:
         eids = f["exam_id"][:]
         if not np.array_equal(eids, exam_id_ref):
             raise RuntimeError(f"Desalinhamento de exam_id em {h5_path.name}!")
-        n_done = int(np.sum(f["done"][:]))
-        if n_done != len(exam_id_ref):
-            raise RuntimeError(f"Arquivo incompleto {h5_path.name}: {n_done}/{len(exam_id_ref)} concluídos.")
-
         btd7_np = np.stack([np.asarray(f[k][:], dtype=np.float32) for k in BTD7_NAMES], axis=1)
         hist_fval_np = np.asarray(f["hist_fval"][:], dtype=np.float32)
         hist_delta_np = np.asarray(f["hist_delta"][:], dtype=np.float32)
         relerr_np = np.asarray(f["relerr"][:], dtype=np.float32)[:, None]
-
         meta = {
             "metodo": str(f.attrs.get("metodo", "?")),
             "modo": str(f.attrs.get("modo", "?")),
             "R": int(f.attrs.get("R", -1)),
             "Lr": int(f.attrs.get("Lr", -1)),
             "max_iter": int(f.attrs.get("max_iter", 1000)),
-            "cid": str(f.attrs.get("cid", f.attrs.get("modo", ""))),
             "tempo_total_amort_s": float(np.sum(f["seg_amortized_s"][:])),
         }
-
-    btd7_c, bad1 = limpar_tensor_cpu(torch.from_numpy(btd7_np))
-    hf_c, bad2 = limpar_tensor_cpu(torch.from_numpy(hist_fval_np))
-    hd_c, bad3 = limpar_tensor_cpu(torch.from_numpy(hist_delta_np))
-    re_c, bad4 = limpar_tensor_cpu(torch.from_numpy(relerr_np))
-    meta["n_nan_inf_corrigidos"] = bad1 + bad2 + bad3 + bad4
-
+    btd7_c, _ = limpar_tensor_cpu(torch.from_numpy(btd7_np))
+    hf_c, _ = limpar_tensor_cpu(torch.from_numpy(hist_fval_np))
+    hd_c, _ = limpar_tensor_cpu(torch.from_numpy(hist_delta_np))
+    re_c, _ = limpar_tensor_cpu(torch.from_numpy(relerr_np))
     return {"btd7": btd7_c, "hist_fval": hf_c, "hist_delta": hd_c, "relerr": re_c}, meta
 
 
@@ -343,76 +327,200 @@ def main() -> None:
         patient_id = f2["patient_id"][:]
         af = f2["AF"][:]
         is_test = f2["is_test"][:]
+        if "split_code" in f2:
+            split_code = f2["split_code"][:]
+            is_val = f2["is_val"][:] if "is_val" in f2 else (split_code == 1).astype(np.uint8)
+        else:
+            split_code = np.where(is_test == 1, 2, 0).astype(np.uint8)
+            is_val = np.zeros_like(is_test, dtype=np.uint8)
         is_pilot = f2["is_pilot"][:]
         pilot_code = f2["pilot_code"][:]
+        fs_hz = float(f2.attrs.get("fs_hz", 400.0))
 
         if not np.array_equal(exam_id, f3["exam_id"][:]):
             raise RuntimeError("Desalinhamento de exam_id entre Fase 2 e Fase 3!")
 
         rri5_np = np.asarray(f2["rri_5_sec"][:], dtype=np.float32)
+        r_peaks_rel_np = np.asarray(f2["r_peaks_rel"][:], dtype=np.int32)
         hist30_np = np.asarray(f2["rri_hist_30"][:], dtype=np.float32)
 
         feat_h_np = np.asarray(f3["feat_h"][:], dtype=np.float32)
         feat_iraw_np = np.asarray(f3["feat_i_raw"][:], dtype=np.float32)
         feat_imorph_np = np.asarray(f3["feat_i_morph"][:], dtype=np.float32)
-        feat_j_np = np.asarray(f3["feat_j"][:], dtype=np.float32)
+        has_feat_j = "feat_j" in f3
+        feat_j_np = np.asarray(f3["feat_j"][:], dtype=np.float32) if has_feat_j else None
         feat_l_np = np.asarray(f3["feat_l"][:], dtype=np.float32)
+
         svd_names = json.loads(f3.attrs["feature_names_json"])
         lead_names_svd = json.loads(f3.attrs.get("lead_names_svd", '["DII"]'))
+        k_svd = int(f3.attrs.get("k_svd_chosen", len(lead_names_svd)))
+
+        if "x_rep_233" in f3:
+            x_rep_np = np.asarray(f3["x_rep_233"][:], dtype=np.float32)  # (N, K_svd, 233)
+        else:
+            # Fallback automático caso o HDF5 da Fase 3 seja de uma execução anterior
+            w_inferred = feat_iraw_np.shape[1] // max(k_svd, 1)
+            x_rep_np = feat_iraw_np.reshape(len(exam_id), k_svd, w_inferred).astype(np.float32)
 
     n_total = len(exam_id)
-    tr_mask_np = is_test == 0
+    w_beat = int(x_rep_np.shape[2])
+    tr_mask_np = split_code == 0
+    va_mask_np = split_code == 1
+    te_mask_np = split_code == 2
+    non_tr_mask_np = ~tr_mask_np
+
+    assert len(set(patient_id[tr_mask_np]) & set(patient_id[va_mask_np])) == 0, "Vazamento treino∩val!"
+    assert len(set(patient_id[tr_mask_np]) & set(patient_id[te_mask_np])) == 0, "Vazamento treino∩teste!"
+    assert len(set(patient_id[va_mask_np]) & set(patient_id[te_mask_np])) == 0, "Vazamento val∩teste!"
+
     print(
         f"Base consolidada: {n_total:,} exames (Treino={int(tr_mask_np.sum()):,} | "
-        f"Teste={int((~tr_mask_np).sum()):,} | FA={int(af.sum()):,} [{100*af.mean():.2f}%]) "
-        f"| Derivações SVD={lead_names_svd}"
+        f"Validação={int(va_mask_np.sum()):,} | Teste={int(te_mask_np.sum()):,} | "
+        f"FA={int(af.sum()):,} [{100*af.mean():.2f}%]) "
+        f"| Derivações SVD={lead_names_svd} (K={k_svd}, N={w_beat})"
     )
 
-    y_all = torch.from_numpy(af.astype(np.int64))
+    y_all_np = af.astype(np.int64)
+    y_all = torch.from_numpy(y_all_np)
     tr_mask = torch.from_numpy(tr_mask_np)
     y_tr = y_all[tr_mask]
+    y_tr_np = y_all_np[tr_mask_np]
     pat_tr_np = patient_id[tr_mask_np]
 
+    # 2) Atributos de Ritmo / HRV (incluindo Tabela I + Distância de Toeplitz de Geirnaert 2018)
     rri5_c, _ = limpar_tensor_cpu(torch.from_numpy(rri5_np))
     hist30_c, _ = limpar_tensor_cpu(torch.from_numpy(hist30_np))
+    hrv7_np = extrair_hrv_geirnaert_tabela1(rri5_np, r_peaks_rel_np, fs_hz=fs_hz)
+    hrv7_c, _ = limpar_tensor_cpu(torch.from_numpy(hrv7_np))
+    hrv_rri12_c = torch.cat([rri5_c, hrv7_c], dim=1)
+    hrv_rri12_names = RRI5_NAMES + GEIRNAERT_HRV7_NAMES
 
-    svd_c = {}
-    for k_s, arr_s in [
-        ("h", feat_h_np), ("i_raw", feat_iraw_np), ("i_morph", feat_imorph_np),
-        ("j", feat_j_np), ("l", feat_l_np),
-    ]:
-        svd_c[k_s], _ = limpar_tensor_cpu(torch.from_numpy(arr_s))
+    # =========================================================================
+    # 3) SUBESPAÇO DE GEIRNAERT ET AL. (2018): SELEÇÃO DO POSTO r E PROJEÇÃO
+    # =========================================================================
+    print("\n" + "=" * 96)
+    print(
+        f"[5.1] MODELO DE SUBESPAÇO GEIRNAERT ET AL. (2018) — SELEÇÃO DO POSTO r ∈ "
+        f"[{GEIRNAERT_R_MIN}, {GEIRNAERT_R_MAX}] VIA {GEIRNAERT_CV_FOLDS}-FOLD StratifiedGroupKFold"
+    )
+    print("=" * 96)
 
-    svd_all_compact_c = torch.cat([svd_c["h"], svd_c["i_morph"], svd_c["j"], svd_c["l"]], dim=1)
-    svd_all_compact_names = svd_names["h"] + svd_names["i_morph"] + svd_names["j"] + svd_names["l"]
+    t_geir_0 = time.perf_counter()
+    r_otimo, df_rank_cv = estimar_posto_otimo_geirnaert_cv(
+        X_rep_train=x_rep_np[tr_mask_np],
+        y_train=y_tr_np,
+        patient_ids_train=pat_tr_np,
+        r_min=GEIRNAERT_R_MIN,
+        r_max=GEIRNAERT_R_MAX,
+        n_folds=GEIRNAERT_CV_FOLDS,
+        w_top=GEIRNAERT_TOP_W,
+        seed=SEED,
+    )
+    rank_csv_path = OUTPUT_DIR / "fase5_geirnaert_rank_cv.csv"
+    df_rank_cv.to_csv(rank_csv_path, index=False)
 
-    # 2) Carrega os bancos BTD disponíveis (Método B Rápido, Método C Fiel, Método C Rápido)
+    print("Top-8 postos candidatos no K-Fold do treino:")
+    print(
+        df_rank_cv.sort_values(
+            ["cv_f1_calibrado_media", "cv_auc_pr_sim_media"], ascending=False
+        ).head(8).to_string(index=False)
+    )
+
+    # Ajusta D_model ESTRITAMENTE no conjunto de treino (80%) com o posto r* escolhido
+    if k_svd == 1:
+        sub_model = ajustar_modelo_svd_1lead(
+            x_rep_np[tr_mask_np], y_tr_np, pat_tr_np, rank_r=r_otimo
+        )
+        modo_subespaco = f"SVD 1-Lead (Eq. 1: D_model ≈ U_time @ S @ U_rec^T, r={r_otimo})"
+    else:
+        sub_model = ajustar_modelo_mlsvd(
+            x_rep_np[tr_mask_np], y_tr_np, pat_tr_np,
+            r_lead=k_svd, r_time=min(r_otimo, w_beat), r_recording=r_otimo,
+        )
+        modo_subespaco = (
+            f"MLSVD Multi-Lead (Eq. 2: B = (U_time ⊗ U_lead) @ S_(3)^T, "
+            f"rank=({sub_model.r_lead},{sub_model.r_time},{sub_model.r_recording}))"
+        )
+
+    # Projeta gravações de treino e gravações inéditas (validação e teste) na base B
+    # (Em validação/teste, usa c_rec^(new) = S_hat^(-1) @ U_hat_time^T @ x_r^(new) p/ 1 lead, ou B^+ vec(X_r))
+    proj_tr = projetar_novas_gravacoes(sub_model, x_rep_np[tr_mask_np])
+    proj_non_tr = projetar_novas_gravacoes(sub_model, x_rep_np[non_tr_mask_np])
+
+    # Calcula scores de similaridade ponderada f^(new) (mascarando patient_id no treino!)
+    sim_tr = calcular_scores_similaridade_geirnaert(
+        sub_model, proj_tr["c_tilde"], query_patient_ids=pat_tr_np, w_top=GEIRNAERT_TOP_W
+    )
+    sim_non_tr = calcular_scores_similaridade_geirnaert(
+        sub_model, proj_non_tr["c_tilde"], query_patient_ids=None, w_top=GEIRNAERT_TOP_W
+    )
+    tempo_geirnaert_s = time.perf_counter() - t_geir_0
+
+    # Monta tensores completos alinhados aos índices globais (sem qualquer vazamento de val/teste!)
+    c_rec_all = np.empty((n_total, r_otimo), dtype=np.float32)
+    c_rec_all[tr_mask_np] = proj_tr["c_rec"]
+    c_rec_all[non_tr_mask_np] = proj_non_tr["c_rec"]
+
+    c_tilde_err_all = np.empty((n_total, r_otimo + 1), dtype=np.float32)
+    c_tilde_err_all[tr_mask_np] = np.hstack([proj_tr["c_tilde"], proj_tr["rel_proj_err"]])
+    c_tilde_err_all[non_tr_mask_np] = np.hstack([proj_non_tr["c_tilde"], proj_non_tr["rel_proj_err"]])
+
+    sim_all = np.empty((n_total, 3), dtype=np.float32)
+    sim_all[tr_mask_np] = sim_tr
+    sim_all[non_tr_mask_np] = sim_non_tr
+
+    c_rec_t, _ = limpar_tensor_cpu(torch.from_numpy(c_rec_all))
+    c_tilde_t, _ = limpar_tensor_cpu(torch.from_numpy(c_tilde_err_all))
+    sim_t, _ = limpar_tensor_cpu(torch.from_numpy(sim_all))
+
+    c_rec_names = [f"geirnaert_c_rec_{i:02d}" for i in range(1, r_otimo + 1)]
+    c_tilde_names = [f"geirnaert_c_tilde_{i:02d}" for i in range(1, r_otimo + 1)] + ["geirnaert_rel_proj_err"]
+
+    print(
+        f"\n[DECISÃO GEIRNAERT] {modo_subespaco} | W={GEIRNAERT_TOP_W} | "
+        f"Tempo CV + projeção: {tempo_geirnaert_s:.2f} s\n"
+        f"  - Base B shape: {sub_model.B_basis.shape} | U_time: {sub_model.U_time.shape} | "
+        f"U_recording (treino): {sub_model.U_recording.shape}"
+    )
+
+    # 4) Carrega blocos locais do Método A (SVD por exame)
+    svd_c: Dict[str, torch.Tensor] = {}
+    blocos_svd_compact = ["h", "i_morph", "l"]
+    svd_c["h"], _ = limpar_tensor_cpu(torch.from_numpy(feat_h_np))
+    svd_c["i_raw"], _ = limpar_tensor_cpu(torch.from_numpy(feat_iraw_np))
+    svd_c["i_morph"], _ = limpar_tensor_cpu(torch.from_numpy(feat_imorph_np))
+    svd_c["l"], _ = limpar_tensor_cpu(torch.from_numpy(feat_l_np))
+    if has_feat_j and feat_j_np is not None:
+        svd_c["j"], _ = limpar_tensor_cpu(torch.from_numpy(feat_j_np))
+        blocos_svd_compact = ["h", "i_morph", "j", "l"]
+
+    svd_all_compact_c = torch.cat([svd_c[k_b] for k_b in blocos_svd_compact], dim=1)
+    svd_all_compact_names: List[str] = []
+    for k_b in blocos_svd_compact:
+        svd_all_compact_names.extend(svd_names[k_b])
+
+    # 5) Bancos BTD (apenas se ENABLE_BTD=True)
     bancos_btd: Dict[str, Dict[str, torch.Tensor]] = {}
     metas_btd: Dict[str, Dict] = {}
     mapa_btd = [
-        ("B_rapido", "metodo_B_rapido", "B (Hankel-BTD Rápido)",      FASE4C_B_RAP_H5),
-        ("C_fiel",   "metodo_C_fiel",   "C (SVD-Hankel-BTD Fiel)",    FASE4B_C_FIEL_H5),
-        ("C_rapido", "metodo_C_rapido", "C (SVD-Hankel-BTD Rápido)",  FASE4C_C_RAP_H5),
+        ("B_rapido", "metodo_B_rapido", "B (Hankel-BTD Rápido)",     FASE4C_B_RAP_H5),
+        ("C_fiel",   "metodo_C_fiel",   "C (SVD-Hankel-BTD Fiel)",   FASE4B_C_FIEL_H5),
+        ("C_rapido", "metodo_C_rapido", "C (SVD-Hankel-BTD Rápido)", FASE4C_C_RAP_H5),
     ]
-    for tag, _, _, path_h5 in mapa_btd:
-        if not path_h5.exists():
-            if EXIGIR_TODOS_BANCOS_BTD:
-                raise FileNotFoundError(f"Arquivo BTD obrigatório não encontrado: {path_h5}")
-            print(f"  [AVISO] Banco BTD '{tag}' não encontrado ({path_h5}); seguindo sem ele.")
-            continue
-        bancos_btd[tag], metas_btd[tag] = carregar_banco_btd_cpu(path_h5, exam_id)
-        print(
-            f"  [BTD OK] {tag:8s} | R={metas_btd[tag]['R']}, Lr={metas_btd[tag]['Lr']} "
-            f"| max_iter={metas_btd[tag]['max_iter']} | NaN/Inf corrigidos={metas_btd[tag]['n_nan_inf_corrigidos']}"
-        )
-
+    if ENABLE_BTD:
+        for tag, _, _, path_h5 in mapa_btd:
+            if not path_h5.exists():
+                if EXIGIR_TODOS_BANCOS_BTD:
+                    raise FileNotFoundError(f"Arquivo BTD obrigatório não encontrado: {path_h5}")
+                continue
+            bancos_btd[tag], metas_btd[tag] = carregar_banco_btd_cpu(path_h5, exam_id)
     tags_btd_ativas = list(bancos_btd.keys())
 
     # =========================================================================
-    # 3) MONTAGEM E GRAVAÇÃO DO HDF5 CONSOLIDADO (CONFIGURAÇÕES a A l)
+    # 6) MONTAGEM E GRAVAÇÃO DO HDF5 CONSOLIDADO
     # =========================================================================
     print("\n" + "=" * 96)
-    print("[5.1] MONTAGEM DAS CONFIGURAÇÕES DE ATRIBUTOS (a a l) EM HDF5 CONSOLIDADO (100% CPU)")
+    print("[5.2] MONTAGEM DAS CONFIGURAÇÕES DE ATRIBUTOS (RITMO + GEIRNAERT 2018 + SVD LOCAL)")
     print("=" * 96)
 
     out_h5 = OUTPUT_DIR / "fase5_conjuntos_atributos.hdf5"
@@ -434,65 +542,119 @@ def main() -> None:
             "origem": origem,
         })
 
-    fval150_names = [f"fval_it{i:03d}" for i in range(1, HIST_LEN + 1)]
-    delta150_names = [f"delta_it{i:03d}" for i in range(1, HIST_LEN + 1)]
-
     with h5py.File(out_h5, "w") as f_out:
         f_out.create_dataset("exam_id", data=exam_id)
         f_out.create_dataset("patient_id", data=patient_id)
         f_out.create_dataset("AF", data=af)
+        f_out.create_dataset("split_code", data=split_code)
+        f_out.create_dataset("is_val", data=is_val)
         f_out.create_dataset("is_test", data=is_test)
         f_out.create_dataset("is_pilot", data=is_pilot)
         f_out.create_dataset("pilot_code", data=pilot_code)
+
+        # Entradas brutas para que a Fase 6 reajuste D_model DENTRO de cada dobra do K-Fold/GridSearch!
+        g_raw = f_out.create_group("geirnaert_raw_inputs")
+        g_raw.create_dataset(
+            "x_rep_flat",
+            data=x_rep_np.reshape(n_total, k_svd * w_beat).astype(np.float32),
+            compression=HDF5_COMPRESSION,
+        )
+        g_raw.create_dataset(
+            "hrv_rri12",
+            data=hrv_rri12_c.numpy().astype(np.float32),
+            compression=HDF5_COMPRESSION,
+        )
+
         f_out.attrs["seed"] = SEED
         f_out.attrs["lead_names_svd"] = json.dumps(lead_names_svd)
+        f_out.attrs["k_svd"] = k_svd
+        f_out.attrs["w_beat"] = w_beat
+        f_out.attrs["geirnaert_rank_r_otimo"] = r_otimo
+        f_out.attrs["geirnaert_top_w"] = GEIRNAERT_TOP_W
+        f_out.attrs["geirnaert_tempo_cv_proj_s"] = round(tempo_geirnaert_s, 3)
         f_out.attrs["bancos_btd_meta"] = json.dumps(metas_btd)
         f_out.attrs["compute_backend"] = "CPU_LINUX"
 
-        # --- Compartilhadas (Ritmo) ---
+        # --- Grupo 1: Atributos de Ritmo / HRV ---
         g_shared = f_out.create_group("shared")
-        _salvar_cfg(g_shared, "a_rri5", rri5_c, RRI5_NAMES, "Shared (A/B/C)", "Silvan (2026), Seção 3.5")
-        _salvar_cfg(g_shared, "a_rri_hist30", hist30_c, HIST30_NAMES, "Shared (Braz)", "Braz (2025), Seção 5.2 / Tabela 7")
+        _salvar_cfg(g_shared, "a_rri5", rri5_c, RRI5_NAMES, "Shared (Ritmo)", "5 RRIs brutos (s)")
+        _salvar_cfg(g_shared, "a_hrv_geirnaert", hrv_rri12_c, hrv_rri12_names, "Shared (Geirnaert HRV)", "Geirnaert (2018), Tabela I + Alg. 1 (Toeplitz) + RRIs")
+        _salvar_cfg(g_shared, "a_rri_hist30", hist30_c, HIST30_NAMES, "Shared (Hist RRI)", "Histograma 30 bins de RRIs")
 
-        # --- Método A (SVD): configurações h, i_raw, i_morph, j, l, svd_all + combinações k com RRIs ---
+        # --- Grupo 2: Método do Artigo Geirnaert et al. (2018) ---
+        g_geir = f_out.create_group("geirnaert_2018")
+        _salvar_cfg(
+            g_geir, "g1_c_rec", c_rec_t, c_rec_names,
+            "Geirnaert (2018)", f"Subseções II-B/C & III-B/D: c_rec = S^-1 U_time^T x_r (r={r_otimo})",
+        )
+        _salvar_cfg(
+            g_geir, "g2_c_tilde_norm", c_tilde_t, c_tilde_names,
+            "Geirnaert (2018)", f"Subseção II-B: c_tilde normalizado + erro de projeção (r={r_otimo})",
+        )
+        _salvar_cfg(
+            g_geir, "g3_sim_scores", sim_t, SIM3_NAMES,
+            "Geirnaert (2018)", f"Subseção II-C: Scores de similaridade f^(new) (W={GEIRNAERT_TOP_W}, r={r_otimo})",
+        )
+        _salvar_cfg(
+            g_geir, "g4_hrv_c_rec", torch.cat([hrv_rri12_c, c_rec_t], dim=1), hrv_rri12_names + c_rec_names,
+            "Geirnaert (2018)", f"Seção III-E / V: HRV (Tabela I) + c_rec direto (r={r_otimo})",
+        )
+        _salvar_cfg(
+            g_geir, "g5_hrv_c_tilde", torch.cat([hrv_rri12_c, c_tilde_t], dim=1), hrv_rri12_names + c_tilde_names,
+            "Geirnaert (2018)", f"Seção III-E / V: HRV (Tabela I) + c_tilde normalizado (r={r_otimo})",
+        )
+        _salvar_cfg(
+            g_geir, "g6_hrv_sim_scores", torch.cat([hrv_rri12_c, sim_t], dim=1), hrv_rri12_names + SIM3_NAMES,
+            "Geirnaert (2018)", f"Tabela III / Seção IV-A: HRV (Tabela I) + Similaridade f^(new) (r={r_otimo})",
+        )
+
+        # --- Grupo 3: Método A — Blocos Locais de SVD por Exame (Comparação / Ablação) ---
         g_a = f_out.create_group("metodo_A_svd")
-        _salvar_cfg(g_a, "h_svd_svals",      svd_c["h"],        svd_names["h"],        "A (SVD)", "Proposta (Silvan 3.3 / Geirnaert)")
-        _salvar_cfg(g_a, "i_v1_raw",         svd_c["i_raw"],    svd_names["i_raw"],    "A (SVD)", "Proposta (Silvan 3.3, v1_tilde)")
-        _salvar_cfg(g_a, "i_v1_morph",       svd_c["i_morph"],  svd_names["i_morph"],  "A (SVD)", "Proposta (descritores de v1_tilde)")
-        _salvar_cfg(g_a, "j_hankel_svd",     svd_c["j"],        svd_names["j"],        "A (SVD)", "Proposta (contraparte matricial BTD)")
-        _salvar_cfg(g_a, "l_asvc_atrial",    svd_c["l"],        svd_names["l"],        "A (SVD)", "Proposta (Oliveira Seções 3.5 e 5.2)")
-        _salvar_cfg(g_a, "svd_all_compact",  svd_all_compact_c, svd_all_compact_names, "A (SVD)", "Proposta (h + i_morph + j + l)")
+        _salvar_cfg(g_a, "h_svd_svals",   svd_c["h"],       svd_names["h"],       "A (SVD Local)", "Espectro singular dos 6 batimentos")
+        _salvar_cfg(g_a, "i_v1_raw",      svd_c["i_raw"],   svd_names["i_raw"],   "A (SVD Local)", "Batimento representativo x_r bruto (233 am.)")
+        _salvar_cfg(g_a, "i_v1_morph",    svd_c["i_morph"], svd_names["i_morph"], "A (SVD Local)", "Descritores morfológicos/espectrais de x_r")
+        if "j" in svd_c:
+            _salvar_cfg(g_a, "j_hankel_svd", svd_c["j"], svd_names["j"], "A (SVD Local)", "Espectro singular da matriz de Hankel")
+        _salvar_cfg(g_a, "l_asvc_atrial", svd_c["l"],       svd_names["l"],       "A (SVD Local)", "Cancelamento ventricular ASVC + DF/SC atrial")
+        _salvar_cfg(
+            g_a, "svd_all_compact", svd_all_compact_c, svd_all_compact_names,
+            "A (SVD Local)", f"Combinação ({' + '.join(blocos_svd_compact)})",
+        )
 
-        for suf, key_s, orig_s in [
-            ("k_rri_h",          "h",       "RRIs + (h)"),
-            ("k_rri_i_raw",      "i_raw",   "RRIs + (i_raw)"),
-            ("k_rri_i_morph",    "i_morph", "RRIs + (i_morph)"),
-            ("k_rri_j",          "j",       "RRIs + (j)"),
-            ("k_rri_l",          "l",       "RRIs + (l)"),
-        ]:
+        pares_k = [
+            ("k_rri_h",       "h",       "RRIs + (h)"),
+            ("k_rri_i_raw",   "i_raw",   "RRIs + (i_raw)"),
+            ("k_rri_i_morph", "i_morph", "RRIs + (i_morph)"),
+            ("k_rri_l",       "l",       "RRIs + (l)"),
+        ]
+        if "j" in svd_c:
+            pares_k.insert(3, ("k_rri_j", "j", "RRIs + (j)"))
+        for suf, key_s, orig_s in pares_k:
             X_k = torch.cat([rri5_c, svd_c[key_s]], dim=1)
-            _salvar_cfg(g_a, suf, X_k, RRI5_NAMES + svd_names[key_s], "A (SVD)", f"Proposta ({orig_s})")
+            _salvar_cfg(g_a, suf, X_k, RRI5_NAMES + svd_names[key_s], "A (SVD Local)", orig_s)
 
         _salvar_cfg(
             g_a, "k_rri_svd_all_compact",
             torch.cat([rri5_c, svd_all_compact_c], dim=1),
             RRI5_NAMES + svd_all_compact_names,
-            "A (SVD)", "Proposta (RRIs + h + i_morph + j + l)",
+            "A (SVD Local)", f"RRIs + {' + '.join(blocos_svd_compact)}",
         )
 
-        # --- Métodos B e C (se disponíveis) ---
+        # --- Métodos B e C (somente se ENABLE_BTD=True e arquivos presentes) ---
+        fval150_names = [f"fval_it{i:03d}" for i in range(1, HIST_LEN + 1)]
+        delta150_names = [f"delta_it{i:03d}" for i in range(1, HIST_LEN + 1)]
         for tag, g_name, met_lbl, _ in mapa_btd:
             if tag not in bancos_btd:
                 continue
             grp = f_out.create_group(g_name)
             bd = bancos_btd[tag]
-            _salvar_cfg(grp, "b_btd7",              bd["btd7"], BTD7_NAMES, met_lbl, "Silvan (2026) / Braz (2025)")
-            _salvar_cfg(grp, "c_rri_btd7",          torch.cat([rri5_c, bd["btd7"]], dim=1), RRI5_NAMES + BTD7_NAMES, met_lbl, "Silvan (2026), Seção 3.5")
-            _salvar_cfg(grp, "c_btd7_hist30",       torch.cat([bd["btd7"], hist30_c], dim=1), BTD7_NAMES + HIST30_NAMES, met_lbl, "Braz (2025), Tabela 8")
-            _salvar_cfg(grp, "d_fval150",           bd["hist_fval"], fval150_names, met_lbl, "Braz (2025), Seção 5.3")
-            _salvar_cfg(grp, "e_fval_delta300",     torch.cat([bd["hist_fval"], bd["hist_delta"]], dim=1), fval150_names + delta150_names, met_lbl, "Braz (2025), Seção 5.3")
-            _salvar_cfg(grp, "f_fval_delta_rel301", torch.cat([bd["hist_fval"], bd["hist_delta"], bd["relerr"]], dim=1), fval150_names + delta150_names + ["relerr"], met_lbl, "Braz (2025), Seção 5.3")
-            _salvar_cfg(grp, "g_fval_hist180",      torch.cat([bd["hist_fval"], hist30_c], dim=1), fval150_names + HIST30_NAMES, met_lbl, "Braz (2025), Seção 5.3")
+            _salvar_cfg(grp, "b_btd7", bd["btd7"], BTD7_NAMES, met_lbl, "BTD-7")
+            _salvar_cfg(grp, "c_rri_btd7", torch.cat([rri5_c, bd["btd7"]], dim=1), RRI5_NAMES + BTD7_NAMES, met_lbl, "RRIs + BTD-7")
+            _salvar_cfg(grp, "c_btd7_hist30", torch.cat([bd["btd7"], hist30_c], dim=1), BTD7_NAMES + HIST30_NAMES, met_lbl, "BTD-7 + Hist30")
+            _salvar_cfg(grp, "d_fval150", bd["hist_fval"], fval150_names, met_lbl, "fval(150)")
+            _salvar_cfg(grp, "e_fval_delta300", torch.cat([bd["hist_fval"], bd["hist_delta"]], dim=1), fval150_names + delta150_names, met_lbl, "fval+delta(300)")
+            _salvar_cfg(grp, "f_fval_delta_rel301", torch.cat([bd["hist_fval"], bd["hist_delta"], bd["relerr"]], dim=1), fval150_names + delta150_names + ["relerr"], met_lbl, "fval+delta+relerr")
+            _salvar_cfg(grp, "g_fval_hist180", torch.cat([bd["hist_fval"], hist30_c], dim=1), fval150_names + HIST30_NAMES, met_lbl, "fval+Hist30")
 
     df_cat = pd.DataFrame(catalogo_configs)
     df_cat.to_csv(OUTPUT_DIR / "fase5_catalogo_configuracoes.csv", index=False)
@@ -500,138 +662,88 @@ def main() -> None:
     print(f"\nHDF5 consolidado salvo em: {out_h5} ({out_h5.stat().st_size / (1024**2):.1f} MB)")
 
     # =========================================================================
-    # 4) ANÁLISE ESTATÍSTICA 1: ESTATÍSTICAS DE ITERAÇÕES POR CLASSE (CPU)
-    # =========================================================================
-    if tags_btd_ativas:
-        print("\n" + "=" * 96)
-        print("[5.2] ESTATÍSTICAS DO NÚMERO DE ITERAÇÕES POR CLASSE (100% CPU)")
-        print("=" * 96)
-        iter_rows = []
-        for tag in tags_btd_ativas:
-            iter_rows.extend(
-                estatisticas_iteracoes_por_classe_cpu(
-                    bancos_btd[tag]["btd7"][:, 0], y_all, metas_btd[tag]["max_iter"], tag
-                )
-            )
-        df_iter = pd.DataFrame(iter_rows)
-        print(df_iter.to_string(index=False))
-        df_iter.to_csv(OUTPUT_DIR / "fase5_iteracoes_por_classe.csv", index=False)
-
-    # =========================================================================
-    # 5) ANÁLISE ESTATÍSTICA 2: TESTE U DE MANN-WHITNEY (α = 1e-2, 100% CPU)
+    # 7) ANÁLISE ESTATÍSTICA: TESTE U DE MANN-WHITNEY (α = 1e-2, 100% CPU)
     # =========================================================================
     print("\n" + "=" * 96)
-    print(f"[5.3] TESTE U DE MANN-WHITNEY (100% CPU, α = {ALPHA_MANN_WHITNEY} — Braz, Seção 6.1)")
+    print(f"[5.3] TESTE U DE MANN-WHITNEY (100% CPU, α = {ALPHA_MANN_WHITNEY})")
     print("=" * 96)
-    mw_frames = [mann_whitney_u_matriz_cpu(rri5_c, y_all, RRI5_NAMES, "Shared_RRI5")]
-    for tag in tags_btd_ativas:
-        mw_frames.append(mann_whitney_u_matriz_cpu(bancos_btd[tag]["btd7"], y_all, BTD7_NAMES, f"{tag}_BTD7"))
-    mw_frames.extend([
-        mann_whitney_u_matriz_cpu(svd_c["h"],       y_all, svd_names["h"],       "A_SVD_h"),
+    # Nota: atributos de Geirnaert avaliados estritamente no treino (ou projeção out-of-patient)
+    mw_frames = [
+        mann_whitney_u_matriz_cpu(rri5_c, y_all, RRI5_NAMES, "Shared_RRI5"),
+        mann_whitney_u_matriz_cpu(hrv7_c, y_all, GEIRNAERT_HRV7_NAMES, "Geirnaert_HRV7"),
+        mann_whitney_u_matriz_cpu(sim_t[tr_mask], y_tr, SIM3_NAMES, "Geirnaert_SimScores_Train"),
+        mann_whitney_u_matriz_cpu(c_rec_t[tr_mask], y_tr, c_rec_names, "Geirnaert_c_rec_Train"),
+        mann_whitney_u_matriz_cpu(svd_c["h"], y_all, svd_names["h"], "A_SVD_h"),
         mann_whitney_u_matriz_cpu(svd_c["i_morph"], y_all, svd_names["i_morph"], "A_SVD_i_morph"),
-        mann_whitney_u_matriz_cpu(svd_c["j"],       y_all, svd_names["j"],       "A_SVD_j"),
-        mann_whitney_u_matriz_cpu(svd_c["l"],       y_all, svd_names["l"],       "A_SVD_l"),
-    ])
+        mann_whitney_u_matriz_cpu(svd_c["l"], y_all, svd_names["l"], "A_SVD_l"),
+    ]
+    if "j" in svd_c:
+        mw_frames.append(mann_whitney_u_matriz_cpu(svd_c["j"], y_all, svd_names["j"], "A_SVD_j"))
+
     df_mw_all = pd.concat(mw_frames, ignore_index=True)
     df_mw_all.to_csv(OUTPUT_DIR / "fase5_mann_whitney_todos.csv", index=False)
 
-    print("\n--- Indicadores BTD-7 (se presentes) e RRIs ---")
-    sub_btd_rri = df_mw_all[~df_mw_all["grupo"].str.startswith("A_SVD_")]
+    print("\n--- Descritores de HRV + Distância de Toeplitz e Similaridade de Geirnaert (2018) ---")
+    sub_geir_mw = df_mw_all[df_mw_all["grupo"].isin(["Geirnaert_HRV7", "Geirnaert_SimScores_Train"])]
     print(
-        sub_btd_rri[["grupo", "atributo", "mediana_FA", "mediana_NaoFA", "z_stat", "p_valor", "H0_rejeitada_0p01", "efeito_rank_biserial"]]
+        sub_geir_mw[["grupo", "atributo", "mediana_FA", "mediana_NaoFA", "z_stat", "p_valor", "H0_rejeitada_0p01", "efeito_rank_biserial"]]
         .to_string(index=False, float_format=lambda v: f"{v:.4g}")
     )
 
-    print("\n--- Top-15 Atributos do Método A (SVD) por |efeito rank-biserial| ---")
-    sub_svd = df_mw_all[df_mw_all["grupo"].str.startswith("A_SVD_")].sort_values("abs_efeito", ascending=False)
-    n_svd_tot = len(sub_svd)
-    n_svd_rej = int((sub_svd["H0_rejeitada_0p01"] == "Rejeitada").sum())
-    print(f"Resumo Método A (SVD): {n_svd_rej}/{n_svd_tot} atributos rejeitaram H0 (p < {ALPHA_MANN_WHITNEY}).")
+    print("\n--- Top-15 Atributos Globais por |efeito rank-biserial| ---")
+    sub_top = df_mw_all.sort_values("abs_efeito", ascending=False)
     print(
-        sub_svd.head(15)[["grupo", "atributo", "mediana_FA", "mediana_NaoFA", "z_stat", "p_valor", "H0_rejeitada_0p01", "efeito_rank_biserial"]]
+        sub_top.head(15)[["grupo", "atributo", "mediana_FA", "mediana_NaoFA", "z_stat", "p_valor", "efeito_rank_biserial"]]
         .to_string(index=False, float_format=lambda v: f"{v:.4g}")
     )
 
     # =========================================================================
-    # 6) ANÁLISE ESTATÍSTICA 3: IMPORTÂNCIA VIA XGBOOST CPU (10-FOLD CV TREINO)
+    # 8) IMPORTÂNCIA DE ATRIBUTOS VIA XGBOOST CPU (10-FOLD CV NO TREINO)
     # =========================================================================
     print("\n" + "=" * 96)
     print(f"[5.4] IMPORTÂNCIA DE ATRIBUTOS — XGBOOST CPU ({N_FOLDS_XGB_IMP}-FOLD StratifiedGroupKFold NO TREINO)")
     print("=" * 96)
 
-    imp_frames = []
-    for tag in tags_btd_ativas:
-        df_i = importancia_xgboost_10fold_cpu(
-            bancos_btd[tag]["btd7"][tr_mask], y_tr, pat_tr_np, BTD7_NAMES, f"{tag}_BTD7", n_threads=n_threads
-        )
-        imp_frames.append(df_i)
-        print(f"\n  >>> {tag}_BTD7 (Gain normalizado — média ± dp):")
-        print(df_i[["rank_gain", "atributo", "gain_media", "gain_dp", "weight_media"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
-
-    for tag in tags_btd_ativas:
-        X_12 = torch.cat([rri5_c, bancos_btd[tag]["btd7"]], dim=1)[tr_mask]
-        df_i = importancia_xgboost_10fold_cpu(
-            X_12, y_tr, pat_tr_np, RRI5_NAMES + BTD7_NAMES, f"{tag}_RRI_BTD12", n_threads=n_threads
-        )
-        imp_frames.append(df_i)
-        print(f"\n  >>> {tag}_RRI_BTD12 (Top-8 por Gain):")
-        print(df_i.head(8)[["rank_gain", "atributo", "gain_media", "gain_dp"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+    X_geir_comb_tr = torch.cat([hrv_rri12_c, sim_t, c_rec_t], dim=1)[tr_mask]
+    df_imp_geir = importancia_xgboost_10fold_cpu(
+        X_geir_comb_tr, y_tr, pat_tr_np,
+        hrv_rri12_names + SIM3_NAMES + c_rec_names,
+        "Geirnaert_HRV_Sim_cRec", n_threads=n_threads,
+    )
+    print("\n  >>> Geirnaert (HRV + Similaridade + c_rec) — Top-12 atributos por Gain:")
+    print(df_imp_geir.head(12)[["rank_gain", "atributo", "gain_media", "gain_dp"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
 
     df_imp_svd = importancia_xgboost_10fold_cpu(
         svd_all_compact_c[tr_mask], y_tr, pat_tr_np, svd_all_compact_names, "A_SVD_all_compact", n_threads=n_threads
     )
-    imp_frames.append(df_imp_svd)
-    print("\n  >>> A_SVD_all_compact (Top-15 atributos por Gain):")
-    print(df_imp_svd.head(15)[["rank_gain", "atributo", "gain_media", "gain_dp"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
-
     X_rri_svd_tr = torch.cat([rri5_c, svd_all_compact_c], dim=1)[tr_mask]
     df_imp_rri_svd = importancia_xgboost_10fold_cpu(
         X_rri_svd_tr, y_tr, pat_tr_np, RRI5_NAMES + svd_all_compact_names, "A_RRI_SVD_compact", n_threads=n_threads
     )
-    imp_frames.append(df_imp_rri_svd)
-    print("\n  >>> A_RRI_SVD_compact (Top-15 atributos por Gain):")
-    print(df_imp_rri_svd.head(15)[["rank_gain", "atributo", "gain_media", "gain_dp"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+    print("\n  >>> A_RRI_SVD_compact — Top-12 atributos por Gain:")
+    print(df_imp_rri_svd.head(12)[["rank_gain", "atributo", "gain_media", "gain_dp"]].to_string(index=False, float_format=lambda v: f"{v:.4f}"))
 
-    df_imp_all = pd.concat(imp_frames, ignore_index=True)
+    df_imp_all = pd.concat([df_imp_geir, df_imp_svd, df_imp_rri_svd], ignore_index=True)
     df_imp_all.to_csv(OUTPUT_DIR / "fase5_xgboost_importancia_10fold.csv", index=False)
 
     # =========================================================================
-    # 7) ANÁLISE ESTATÍSTICA 4: MATRIZES DE CORRELAÇÃO DE PEARSON (100% CPU)
+    # 9) MATRIZES DE CORRELAÇÃO DE PEARSON (100% CPU)
     # =========================================================================
-    print("\n" + "=" * 96)
-    print("[5.5] MATRIZES DE CORRELAÇÃO DE PEARSON (100% CPU — Braz, Figura 9)")
-    print("=" * 96)
     corr_dir = OUTPUT_DIR / "correlacoes_pearson"
     corr_dir.mkdir(parents=True, exist_ok=True)
 
-    for tag in tags_btd_ativas:
-        df_c7 = correlacao_pearson_cpu(bancos_btd[tag]["btd7"], BTD7_NAMES)
-        df_c7.to_csv(corr_dir / f"pearson_{tag}_BTD7.csv")
-        df_c12 = correlacao_pearson_cpu(torch.cat([rri5_c, bancos_btd[tag]["btd7"]], dim=1), RRI5_NAMES + BTD7_NAMES)
-        df_c12.to_csv(corr_dir / f"pearson_{tag}_RRI_BTD12.csv")
-        print(f"\n  >>> Correlação de Pearson — {tag}_BTD7:")
-        print(df_c7.to_string(float_format=lambda v: f"{v:+.3f}"))
+    correlacao_pearson_cpu(
+        torch.cat([hrv_rri12_c, sim_t], dim=1)[tr_mask], hrv_rri12_names + SIM3_NAMES
+    ).to_csv(corr_dir / "pearson_Geirnaert_HRV_Sim.csv")
 
-    for k_s in ["h", "i_morph", "j", "l"]:
-        df_cs = correlacao_pearson_cpu(svd_c[k_s], svd_names[k_s])
-        df_cs.to_csv(corr_dir / f"pearson_A_SVD_{k_s}.csv")
+    for k_s in blocos_svd_compact:
+        correlacao_pearson_cpu(svd_c[k_s], svd_names[k_s]).to_csv(corr_dir / f"pearson_A_SVD_{k_s}.csv")
 
     top15_svd_names = df_imp_svd.head(min(15, len(df_imp_svd)))["atributo"].tolist()
     top15_svd_idx = [svd_all_compact_names.index(n) for n in top15_svd_names]
-    df_c_top15 = correlacao_pearson_cpu(svd_all_compact_c[:, top15_svd_idx], top15_svd_names)
-    df_c_top15.to_csv(corr_dir / "pearson_A_SVD_top15.csv")
-
-    if tags_btd_ativas:
-        print("\n  >>> Pares com |r| >= 0,70 nos indicadores BTD-7:")
-        for tag in tags_btd_ativas:
-            df_c7 = pd.read_csv(corr_dir / f"pearson_{tag}_BTD7.csv", index_col=0)
-            pares = []
-            for i in range(len(BTD7_NAMES)):
-                for j in range(i + 1, len(BTD7_NAMES)):
-                    val = float(df_c7.iloc[i, j])
-                    if abs(val) >= 0.70:
-                        pares.append(f"{BTD7_NAMES[i]}×{BTD7_NAMES[j]} ({val:+.3f})")
-            print(f"    {tag:8s}: {', '.join(pares) if pares else 'Nenhum par com |r| >= 0,70'}")
+    correlacao_pearson_cpu(svd_all_compact_c[:, top15_svd_idx], top15_svd_names).to_csv(
+        corr_dir / "pearson_A_SVD_top15.csv"
+    )
 
     tempo_s = time.perf_counter() - t0
     ram_mb = medir_ram_pico_mb()
@@ -639,14 +751,23 @@ def main() -> None:
     resumo = {
         "n_exames_total": int(n_total),
         "n_treino": int(tr_mask_np.sum()),
-        "n_teste": int((~tr_mask_np).sum()),
+        "n_teste": int(te_mask_np.sum()),
         "lead_names_svd": lead_names_svd,
+        "k_svd": k_svd,
+        "geirnaert_subspace": {
+            "modo": modo_subespaco,
+            "rank_r_otimo": r_otimo,
+            "r_search_interval": [GEIRNAERT_R_MIN, GEIRNAERT_R_MAX],
+            "cv_folds_rank": GEIRNAERT_CV_FOLDS,
+            "top_w_similarity": GEIRNAERT_TOP_W,
+            "tempo_cv_e_projecao_s": round(tempo_geirnaert_s, 3),
+            "rank_cv_csv": str(rank_csv_path),
+        },
         "n_configuracoes_salvas": len(catalogo_configs),
         "bancos_btd_carregados": tags_btd_ativas,
         "tempo_total_s": round(tempo_s, 2),
         "pico_ram_mb": round(ram_mb, 1),
         "arquivo_hdf5": str(out_h5),
-        "bancos_btd": metas_btd,
         "backend": "CPU_LINUX",
     }
     resumo_path = OUTPUT_DIR / "fase5_resumo.json"

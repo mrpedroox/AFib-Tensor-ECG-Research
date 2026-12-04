@@ -1,0 +1,544 @@
+\documentclass[11pt,a4paper]{article}
+
+% =============================================================================
+% PACOTES E CONFIGURAÇÃO TIPOGRÁFICA (ABNT / PORTUGUÊS DO BRASIL)
+% =============================================================================
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazil]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.2cm,headheight=14pt]{geometry}
+
+\usepackage{amsmath,amssymb,amsfonts,bm}
+\usepackage{booktabs,tabularx,multirow,array,longtable}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{caption}
+\usepackage{hyperref}
+
+% Paleta institucional consistente com a apresentação
+\definecolor{NavyPrimary}{HTML}{12395B}
+\definecolor{TealAccent}{HTML}{137A63}
+\definecolor{SlateText}{HTML}{4B5563}
+\definecolor{SoftBg}{HTML}{F8FAFC}
+\definecolor{SoftTeal}{HTML}{E8F6F2}
+\definecolor{SoftAmber}{HTML}{FFFBEB}
+\definecolor{AmberBorder}{HTML}{D97706}
+\definecolor{RuleGray}{HTML}{CBD5E1}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=NavyPrimary,
+    citecolor=TealAccent,
+    urlcolor=NavyPrimary,
+    pdftitle={Relatório Experimental — Detecção de Fibrilação Atrial em ECG de Canal Único (DII): SVD Local vs. Subespaços de Geirnaert et al. (2018)},
+    pdfauthor={Grupo de Pesquisa AFib-Tensor-ECG (UFC — Campus Sobral)}
+}
+
+% Títulos e cabeçalho
+\titleformat{\section}{\large\bfseries\color{NavyPrimary}}{\thesection.}{0.5em}{}[\vspace{2pt}\color{RuleGray}\titlerule]
+\titleformat{\subsection}{\normalsize\bfseries\color{TealAccent}}{\thesubsection}{0.5em}{}
+\titleformat{\subsubsection}{\small\bfseries\color{NavyPrimary}}{\thesubsubsection}{0.5em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\color{SlateText}Detecção de FA em ECG de Canal Único (\texttt{DII}) — SVD Local vs. Geirnaert et al. (2018)}
+\fancyhead[R]{\footnotesize\color{SlateText}CODE-15\%}
+\fancyfoot[C]{\footnotesize\color{NavyPrimary}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\captionsetup{font=small,labelfont={bf,color=NavyPrimary}}
+\setlist[itemize]{leftmargin=1.4em,itemsep=2pt,topsep=3pt}
+\setlist[enumerate]{leftmargin=1.6em,itemsep=2pt,topsep=3pt}
+
+% Caixas de destaque
+\newtcolorbox{execbox}[1][Síntese Executiva]{
+    colback=SoftTeal,
+    colframe=TealAccent,
+    coltitle=white,
+    fonttitle=\bfseries\small,
+    title=#1,
+    boxrule=0.8pt,
+    arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt
+}
+
+\newtcolorbox{notebox}[1][Nota Metodológica]{
+    colback=SoftBg,
+    colframe=NavyPrimary,
+    coltitle=white,
+    fonttitle=\bfseries\small,
+    title=#1,
+    boxrule=0.7pt,
+    arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt
+}
+
+\newtcolorbox{warnbox}[1][Evolução Recente no Código]{
+    colback=SoftAmber,
+    colframe=AmberBorder,
+    coltitle=white,
+    fonttitle=\bfseries\small,
+    title=#1,
+    boxrule=0.7pt,
+    arc=2pt,
+    left=8pt,right=8pt,top=6pt,bottom=6pt
+}
+
+\newcommand{\vecop}{\operatorname{vec}}
+\newcommand{\sign}{\operatorname{sign}}
+\newcommand{\Dmodel}{\mathbf{D}_{\text{model}}}
+\newcommand{\Tmodel}{\mathcal{D}_{\text{model}}}
+
+% =============================================================================
+% INÍCIO DO DOCUMENTO
+% =============================================================================
+\begin{document}
+
+% Cabeçalho / Capa compacta
+\begin{center}
+    {\footnotesize\bfseries\color{TealAccent} RELATÓRIO DE PESQUISA EXPERIMENTAL \quad|\quad BASE CLÍNICA CODE-15\% \quad|\quad LINUX 100\% CPU}\\[6pt]
+    {\LARGE\bfseries\color{NavyPrimary} Detecção de Fibrilação Atrial em ECG de Canal Único (\texttt{DII}):\\[3pt]
+    SVD Local vs. Subespaços de Geirnaert et al. (2018)}\\[10pt]
+    {\small\color{SlateText}
+    \textbf{Data da Execução Experimental:} 02/12/2026 (01:22--02:08) \quad|\quad
+    \textbf{Atualização Documental:} 02/12/2026\\
+    \textbf{Base de Dados:} CODE-15\% ($10.000$ exames amostrados; $9.736$ válidos pós-controle de qualidade; $9{,}70\%$ FA)\\
+    \textbf{Configuração de Sinal:} 1 única derivação (\texttt{DII}, $K=1$), $400\,\text{Hz}$, janela fixa $[-250\,\text{ms}, +330\,\text{ms}]$ ($233$ amostras)\\
+    \textbf{Ambiente Computacional:} Linux 100\% CPU multi-core (AMD Ryzen 7 7730U --- 8 núcleos / 16 threads, sem GPU)
+    }
+\end{center}
+
+\vspace{4pt}
+
+\begin{execbox}[Síntese Executiva dos Resultados]
+Mesmo operando com \textbf{uma única derivação (\texttt{DII}, $K=1$)} e eliminando o custoso SVD de Hankel, os experimentos alcançaram \textbf{F1 = $0{,}7989$}, \textbf{AUC-PR = $0{,}8668$} (chegando a \textbf{$0{,}8819$} com \texttt{LightGBM}) e \textbf{AUC-ROC = $0{,}9797$} ($0{,}9807$ máx.) no conjunto de teste isolado ($n=1.943$). A formulação de subespaço SVD truncado ($r^*=12$) combinada a atributos de HRV de \textbf{Geirnaert et al. (2018)} (\texttt{g4\_hrv\_c\_rec}, apenas $24$ atributos) conquistou o \textbf{1º lugar geral em F1 e Sensibilidade entre os líderes ($81{,}62\%$)}, superando inclusive a execução anterior de 2 derivações (\texttt{DII + V1}) em \textbf{AUC-PR ($+2{,}36$ p.p.)}, \textbf{AUC-ROC ($+0{,}44$ p.p.)} e \textbf{Sensibilidade ($+4{,}74$ p.p.)}. Paralelamente, o \textbf{Método A compacto} (\texttt{k\_rri\_svd\_all\_compact}, $42$ atributos) atingiu \textbf{F1 = $0{,}7966$} com \textbf{100\% de especificidade em ECGs normais ($0/698$ falsos positivos)} e extração ponta a ponta \textbf{$18{,}6\times$ mais rápida} ($15{,}14\,\text{s}$ vs. $281{,}04\,\text{s}$).
+\end{execbox}
+
+\begin{warnbox}[Nota sobre Atualização Arquitetural Mais Recente no Código]
+Os resultados numéricos reportados nas Seções~\ref{sec:desempenho} a~\ref{sec:erros} referem-se à bateria experimental completa em \texttt{DII} com partição \textbf{80/20} por \texttt{patient\_id}. Subsequentemente, o código em \texttt{versao\_cpu\_linux/} foi atualizado e validado (em teste sintético fim a fim) para adotar \textbf{separação explícita em 3 vias Treino / Validação / Teste (70\% / 15\% / 15\%)} sem sobreposição de pacientes e \texttt{GridSearchCV} nos \textbf{9 classificadores} (incluindo \texttt{SVM} e \texttt{GradientBoosting}), pronto para nova execução sobre \texttt{exames/}, inclusive em modo multi-derivação MLSVD via \texttt{PESQUISA\_LEADS="DII,V1"}.
+\end{warnbox}
+
+% =============================================================================
+\section{Motivação e Evoluções Arquiteturais}
+\label{sec:motivacao}
+% =============================================================================
+
+Esta bateria experimental consolida três evoluções arquiteturais implementadas em \texttt{versao\_cpu\_linux/}:
+
+\begin{enumerate}
+    \item \textbf{Migração para Canal Único (\texttt{DII}, $K=1$) --- Motivação Clínica, Fisiológica e Computacional:}
+    \begin{itemize}
+        \item \emph{Viabilidade em dispositivos vestíveis (wearables):} Monitores ambulatoriais portáteis, adesivos cardíacos (\emph{patches}) e \emph{smartwatches} de triagem populacional operam com apenas 1 canal periférico e não dispõem do eletrodo precordial torácico \texttt{V1}. Dispensar \texttt{V1} em todas as etapas (\texttt{config\_cpu.py}, \texttt{leitura\_dados.py} e \texttt{preprocessamento.py}) viabiliza o embarque fora do ambiente hospitalar.
+        \item \emph{Fisiologia favorável da derivação \texttt{DII}:} Paralela ao vetor elétrico anatômico de despolarização atrial sinusal ($+60^\circ$ no plano frontal), \texttt{DII} captura com nitidez o \textbf{desaparecimento da onda P} na FA ($-52{,}3\%$ na energia pré-QRS e $-56{,}9\%$ na razão $\text{P}/\text{QRS}$) preservando a assinatura espectral residual das ondas $f$ ($3\text{--}9\,\text{Hz}$) pós-cancelamento ventricular ($|r_{\text{rb}}| = 0{,}7758$).
+        \item \emph{Alinhamento algébrico e eficiência de I/O em CPU:} A formulação matricial $\Dmodel$ (Eq.~1 de Geirnaert et al., 2018) foi concebida diretamente para sinais de 1 canal, e gravar apenas \texttt{DII} reduziu em $12{,}2\times$ o armazenamento da Fase~1.
+    \end{itemize}
+
+    \item \textbf{Implementação Integral dos Conceitos de Geirnaert et al. (2018) (\texttt{geirnaert\_svd\_mlsvd.py}):}
+    \begin{itemize}
+        \item Formulação completa tanto para \textbf{1 derivação (SVD truncado, Eq.~1)} quanto para \textbf{múltiplas derivações (MLSVD truncada, Eq.~2 e base $\mathbf{B}$ via produto de Kronecker)}.
+        \item \textbf{Extração de atributos integrada ao treinamento do classificador} via \texttt{GeirnaertFoldFeatureExtractor} no \texttt{Pipeline} do \texttt{scikit-learn}, garantindo reajuste de $\Dmodel$ exclusivamente dentro de cada dobra de treino (\textbf{zero vazamento de dados}).
+    \end{itemize}
+
+    \item \textbf{Remoção do SVD de Hankel + Adição de \texttt{SVM} e \texttt{GridSearchCV}:}
+    \begin{itemize}
+        \item Desativação padrão do bloco \texttt{j\_hankel\_svd} (\texttt{ENABLE\_HANKEL\_SVD = False}), que consumia $92\%$ do tempo da Fase~3 com baixo poder discriminativo isolado ($\text{F1}=0{,}3701$).
+        \item Adição do classificador \texttt{SVM} (kernels \texttt{linear} e \texttt{rbf}, classificador original de Geirnaert et al., 2018) e do Regime~2 (\texttt{GridSearchCV} + \texttt{StratifiedGroupKFold} em 5 dobras).
+    \end{itemize}
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    node distance=0.55cm and 0.45cm,
+    box/.style={
+        rectangle, rounded corners=3pt, draw=NavyPrimary, fill=SoftBg,
+        thick, text width=2.75cm, align=center, font=\scriptsize, inner sep=5pt
+    },
+    boxteal/.style={
+        rectangle, rounded corners=3pt, draw=TealAccent, fill=SoftTeal,
+        thick, text width=2.85cm, align=center, font=\scriptsize, inner sep=5pt
+    },
+    arrow/.style={-{Stealth[length=2.2mm]}, thick, color=NavyPrimary}
+]
+    \node[box] (f1) {\textbf{Fase 1 (7,31 s)}\\10.000 exames\\1 Lead (\texttt{DII})\\Split por paciente};
+    \node[box, right=of f1] (f2) {\textbf{Fase 2 (11,64 s)}\\Chebyshev II\\0,5--40 Hz (FFT)\\9.736 válidos};
+    \node[box, right=of f2] (f3) {\textbf{Fase 3 (3,64 s)}\\SVD Gram $6\times 6$\\$\mathbf{x}_r \in \mathbb{R}^{233}$\\Blocos $h, i, l$};
+    \node[boxteal, right=of f3] (f5) {\textbf{Fase 5 (185,5 s)}\\CV posto $r^*=12$\\$\Dmodel$ / HRV\\19 configs + Estat.};
+    \node[boxteal, right=of f5] (f6) {\textbf{Fase 6 (K-Fold + Grid)}\\9 Classificadores\\$\Dmodel$ por dobra\\171 R1 + 48 R2};
+
+    \draw[arrow] (f1) -- (f2);
+    \draw[arrow] (f2) -- (f3);
+    \draw[arrow] (f3) -- (f5);
+    \draw[arrow] (f2.south) -- ++(0,-0.32) -| (f5.south);
+    \draw[arrow] (f5) -- (f6);
+\end{tikzpicture}
+\caption{Fluxo experimental completo em Linux 100\% CPU (16 threads), com controle de vazamento por \texttt{patient\_id} em todas as fases.}
+\label{fig:pipeline}
+\end{figure}
+
+% =============================================================================
+\section{Formulação Matemática: Geirnaert et al. (2018) e Extração Integrada ao Treinamento}
+\label{sec:geirnaert_math}
+% =============================================================================
+
+Seguindo diretamente a solicitação metodológica de reformular a extração de atributos segundo Geirnaert et al. (2018) e acoplá-la ao treinamento dos classificadores, o módulo \texttt{versao\_cpu\_linux/geirnaert\_svd\_mlsvd.py} implementa integralmente as formulações de canal único (SVD) e multi-canal (MLSVD).
+
+\subsection{Compressão em Batimento Representativo (Subseção II-A)}
+
+Para cada exame $i$, extraem-se 6 batimentos alinhados em torno dos picos R numa janela fixa $[-250\,\text{ms}, +330\,\text{ms}]$ ($N=233$ amostras a $400\,\text{Hz}$), refinados por correlação cruzada via FFT ($\pm 40\,\text{ms}$). Aplicando SVD à matriz de batimentos (via autodecomposição \texttt{eigh} da matriz de Gram $6\times 6$), extrai-se o primeiro vetor singular direito normalizado $\mathbf{x}_r^{(i)} \in \mathbb{R}^{N}$ ($\|\mathbf{x}_r^{(i)}\|_2 = 1$), garantindo polaridade positiva no ápice do complexo QRS (\texttt{\_corrigir\_polaridade\_e\_normalizar\_v1} em \texttt{\_svd\_metodo\_a.py}). No caso de $n_k$ derivações, cada exame é representado pela matriz $\mathbf{X}_r^{(i)} \in \mathbb{R}^{n_k \times N}$.
+
+\subsection{Caso 1 Derivação: Subespaço SVD Truncado e Projeção (Seções II-B e II-C)}
+
+No conjunto de treino com $M$ gravações de 1 derivação, empilham-se os batimentos representativos nas colunas de $\Dmodel \in \mathbb{R}^{N \times M}$, cuja aproximação SVD truncada de posto $r$ é (Eq.~1 do artigo):
+\begin{equation}
+    \Dmodel \approx \hat{\mathbf{U}}_{\text{time}} \hat{\mathbf{S}} \hat{\mathbf{U}}_{\text{recording}}^{T},
+    \qquad \mathbf{B} = \hat{\mathbf{U}}_{\text{time}} \hat{\mathbf{S}} \in \mathbb{R}^{N \times r},
+    \label{eq:svd_1lead}
+\end{equation}
+em que $\hat{\mathbf{U}}_{\text{time}} \in \mathbb{R}^{N \times r}$ e $\hat{\mathbf{U}}_{\text{recording}} \in \mathbb{R}^{M \times r}$ possuem colunas ortonormais e $\hat{\mathbf{S}} \in \mathbb{R}^{r \times r}$ contém os $r$ maiores valores singulares.
+
+Dada uma nova gravação (validação ou teste) comprimida em $\mathbf{x}_r^{(\text{new})} \in \mathbb{R}^{N}$, sua projeção no subespaço gerado pelas colunas de $\mathbf{B}$ fornece o vetor de coeficientes (Subseção~II-C):
+\begin{equation}
+    \mathbf{c}_{\text{rec}}^{(\text{new})} = \hat{\mathbf{S}}^{-1} \hat{\mathbf{U}}_{\text{time}}^{T} \mathbf{x}_r^{(\text{new})} \in \mathbb{R}^{r}.
+    \label{eq:proj_1lead}
+\end{equation}
+Para eliminar variações de escala e ambiguidade de sinal, normaliza-se cada vetor de coeficientes:
+\begin{equation}
+    \tilde{\mathbf{c}}_{\text{rec}}^{(i)} = \sign\!\left(c_{\text{rec},1}^{(i)}\right) \frac{\mathbf{c}_{\text{rec}}^{(i)}}{\left\|\mathbf{c}_{\text{rec}}^{(i)}\right\|_2}.
+    \label{eq:ctilde}
+\end{equation}
+Os \emph{scores} de similaridade morfológica $\mathbf{f}^{(\text{new})} = [f_{\text{NãoFA}},\, f_{\text{FA}},\, f_{\text{FA}} - f_{\text{NãoFA}}]$ são calculados pela média ponderada dos $W=15$ maiores produtos internos $s_i = (\tilde{\mathbf{c}}_{\text{rec}}^{(\text{new})})^T \tilde{\mathbf{c}}_{\text{rec}}^{(i)}$ por classe (com pesos proporcionais a $[16,8,6,4,2,1,\dots,1]$ normalizados), mascarando pares com o mesmo \texttt{patient\_id} quando avaliados dentro do treino.
+
+\subsection{Caso Multi-Derivação: Subespaço MLSVD Truncado e Base $\mathbf{B}$ (Seções III-B e III-D)}
+
+Para $n_k \ge 1$ derivações simultâneas, os batimentos representativos do treino formam o tensor de 3ª ordem $\Tmodel \in \mathbb{R}^{n_k \times N \times M}$, aproximado via Decomposição em Valores Singulares Multilinear (MLSVD) truncada (Eq.~2 do artigo):
+\begin{equation}
+    \Tmodel \approx \hat{\mathcal{S}} \cdot_1 \hat{\mathbf{U}}_{\text{lead}} \cdot_2 \hat{\mathbf{U}}_{\text{time}} \cdot_3 \hat{\mathbf{U}}_{\text{recording}},
+    \label{eq:mlsvd}
+\end{equation}
+onde $\hat{\mathbf{U}}_{\text{lead}} \in \mathbb{R}^{n_k \times r_{\text{lead}}}$, $\hat{\mathbf{U}}_{\text{time}} \in \mathbb{R}^{N \times r_{\text{time}}}$ e $\hat{\mathbf{U}}_{\text{recording}} \in \mathbb{R}^{M \times r_{\text{recording}}}$ formam bases ortonormais para os respectivos modos e $\hat{\mathcal{S}} \in \mathbb{R}^{r_{\text{lead}} \times r_{\text{time}} \times r_{\text{recording}}}$ é o tensor núcleo que captura as interações entre modos.
+
+Cada exame multi-derivação $\mathbf{X}_r^{(i)} \in \mathbb{R}^{n_k \times N}$ é então expresso simultaneamente em todas as derivações por:
+\begin{equation}
+    \vecop\!\left(\mathbf{X}_r^{(i)}\right) \approx \mathbf{B}\,\mathbf{c}_{\text{rec}}^{(i)},
+    \qquad
+    \mathbf{B} = \mathbf{B}_{(3)}^{T} = \left(\hat{\mathbf{U}}_{\text{time}} \otimes \hat{\mathbf{U}}_{\text{lead}}\right) \hat{\mathbf{S}}_{(3)}^{T} \in \mathbb{R}^{(n_k N) \times r_{\text{recording}}},
+    \label{eq:mlsvd_basis}
+\end{equation}
+em que $\mathbf{B}_{(3)}$ é a matricização (\emph{unfolding}) modo-3 de $\mathcal{B} = \hat{\mathcal{S}} \cdot_1 \hat{\mathbf{U}}_{\text{lead}} \cdot_2 \hat{\mathbf{U}}_{\text{time}}$ e $\otimes$ denota o produto de Kronecker. Como as colunas de $\mathbf{B}$ formam uma base não ortogonal para todas as derivações, novas gravações são projetadas por mínimos quadrados:
+\begin{equation}
+    \mathbf{c}_{\text{rec}}^{(\text{new})} = \mathbf{B}^{+} \vecop\!\left(\mathbf{X}_r^{(\text{new})}\right),
+    \label{eq:proj_mlsvd}
+\end{equation}
+seguido da mesma normalização~\eqref{eq:ctilde}, produzindo a base rotulada $\tilde{\mathbf{c}}_{\text{rec}}^{(i)}$ para classificação. No código (\texttt{ajustar\_modelo\_mlsvd} e \texttt{projetar\_novas\_gravacoes}), esse ramo é ativado automaticamente sempre que $K \ge 2$ (ex.: \texttt{PESQUISA\_LEADS="DII,V1"}). Para $n_k=1$ e $r_{\text{lead}}=1$, a MLSVD~\eqref{eq:mlsvd}--\eqref{eq:proj_mlsvd} reduz-se exatamente à formulação SVD~\eqref{eq:svd_1lead}--\eqref{eq:proj_1lead}.
+
+\subsection{Extração de Atributos Integrada ao Treinamento do Classificador}
+
+Em vez de extrair $\mathbf{c}_{\text{rec}}$ ou $\mathbf{f}^{(\text{new})}$ uma única vez antes da validação cruzada (o que causaria vazamento de subespaço), a classe \texttt{GeirnaertFoldFeatureExtractor} atua como \textbf{primeira etapa do \texttt{Pipeline} de treinamento} em \texttt{fase6\_classificacao.py}:
+\begin{itemize}
+    \item No \texttt{fit(X\_fold\_train, y\_fold\_train)}, constrói $\Dmodel$ (ou $\Tmodel$) e a base $\mathbf{B}$ \textbf{estritamente sobre os pacientes de treino da dobra atual}.
+    \item No \texttt{transform(X\_fold\_eval)}, projeta os exames de validação ou teste como gravações inéditas via~\eqref{eq:proj_1lead} ou~\eqref{eq:proj_mlsvd}, gerando \texttt{c\_rec}, \texttt{c\_tilde} (com erro relativo de projeção) ou \texttt{sim\_scores}, opcionalmente concatenados aos 12 descritores de ritmo/HRV.
+    \item Alimenta diretamente todos os \textbf{9 classificadores} (\texttt{SVM}, \texttt{RandomForest}, \texttt{ExtraTrees}, \texttt{GradientBoosting}, \texttt{XGBoost}, \texttt{LightGBM}, \texttt{KNN}, \texttt{LogisticRegression} e \texttt{NaiveBayes}), tanto no Regime~1 (5-Fold CV) quanto no Regime~2 (\texttt{GridSearchCV}).
+\end{itemize}
+
+\subsection{Descritores de HRV (Tabela I) e Distância de Toeplitz (Algoritmo 1)}
+
+Complementando a morfologia, extraem-se os 5 RRIs brutos somados aos 7 índices da Tabela~I de Geirnaert et al. (2018) ($12$ atributos totais em \texttt{a\_hrv\_geirnaert}): $\text{AVRR}$, $\text{RMSSD}$, $\text{pRR50}$, $\text{Cov}(\Delta\text{RR}) = \sigma(\Delta\text{RR})/\text{AVRR}$, $\min(\text{RR})$, razão $\text{SD1}/\text{SD2}$ do gráfico de Poincaré e a \textbf{Distância de Toeplitz} (Algoritmo~1): dada a matriz de distâncias $D_{ij} = |q_j - q_i|$ entre os $P=6$ picos R e sua média por diagonais $D_{\text{toep}}$, define-se $\text{td} = \frac{1}{P}\|D - D_{\text{toep}}\|_F$.
+
+% =============================================================================
+\section{Desempenho Computacional, Retenção e Ensaios Piloto (Fases 1 a 3)}
+\label{sec:desempenho}
+% =============================================================================
+
+A transição para 1 derivação (\texttt{DII}) e a remoção do SVD de Hankel reduziram o tempo somado das Fases~1 a~3 de \textbf{$312{,}07\,\text{s}$ para $22{,}59\,\text{s}$ ($13{,}8\times$ mais rápido)} e o volume em disco dos arquivos HDF5 de \textbf{$2.779{,}0\,\text{MB}$ para $232{,}10\,\text{MB}$ ($12{,}0\times$ menor)}.
+
+\begin{table}[htbp]
+\centering
+\caption{Custo computacional e uso de memória por fase em Linux 100\% CPU (16 threads): canal único (\texttt{DII}) vs. execução anterior (\texttt{DII + V1}).}
+\label{tab:perf}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}llrrrrX@{}}
+\toprule
+\textbf{Fase} & \textbf{Script} & \textbf{Atual ($K=1$, s)} & \textbf{Ant. ($K=2$, s)} & \textbf{Ganho} & \textbf{Pico RAM (MB)} & \textbf{Saída Principal / Observações} \\
+\midrule
+Fase 1 & \texttt{leitura\_dados.py} & \textbf{7,31} & 30,95 & \textbf{4,2$\times$} & 885,10 & 117,35 MB HDF5, $(10000,4096,1)$, 0 NaN/Inf \\
+Fase 2 & \texttt{preprocessamento.py} & \textbf{11,64} & 84,79 & \textbf{7,3$\times$} & 1.422,49 & 87,16 MB HDF5, 9.736 válidos (97,36\%) \\
+Fase 3 & \texttt{\_svd\_metodo\_a.py} & \textbf{3,64} & 196,33 & \textbf{53,9$\times$} & 822,19 & 27,59 MB HDF5 (Beat SVD em 3,50 s; s/ Hankel) \\
+Fase 5 & \texttt{fase5\_atributos\_analise.py} & \textbf{185,51} & 48,09 & --- & 2.168,70 & Inclui CV do posto $r\in[2,30]$ (150,14 s) + 19 configs \\
+Fase 6 & \texttt{fase6\_classificacao.py} & \textbf{2.551,91} & 348,09 & --- & 6.254,50 & 171 modelos R1 + 48 buscas Grid c/ $\Dmodel$ por dobra \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{notebox}[Tempo de Inferência em Produção]
+Os $150{,}14\,\text{s}$ da Fase~5 referem-se à busca única de 29 postos candidatos ($r\in[2,30]\times 5$ dobras) no treino, e os $2.551{,}91\,\text{s}$ ($\sim 42{,}5\,\text{min}$) da Fase~6 às 48 grades completas de \texttt{GridSearchCV}. Com o modelo treinado, extrair pré-processamento + SVD local e classificar todos os $1.943$ exames de teste leva \textbf{$< 0{,}05\,\text{s}$ de inferência} ($15{,}14\,\text{s}$ ponta a ponta desde o sinal bruto para os $9.736$ exames).
+\end{notebox}
+
+\subsection{Retenção da Base e Decisões nos Subconjuntos Piloto (Sem Vazamento)}
+
+Dos $10.000$ exames selecionados na Fase~1 ($974$ FA e $9.026$ não-FA, razão $9{,}27:1$), \textbf{$9.736$ ($97{,}36\%$)} geraram janelas válidas de 5 RRIs apenas em \texttt{DII} (mediana de $1.676$ amostras; $p_5=1.149$, $p_{95}=2.239$):
+\begin{itemize}
+    \item \textbf{Treino (80\%):} $7.793$ exames de $7.595$ pacientes únicos ($759$ FA = $9{,}74\%$), contendo o subconjunto piloto interno ($n=962$ válidos, $89$ FA).
+    \item \textbf{Teste (20\%):} $1.943$ exames de $1.899$ pacientes únicos ($185$ FA = $9{,}52\%$, $1.758$ não-FA). \textbf{Sobreposição de pacientes: 0}.
+    \item \textbf{Descartes ($264$ exames = $2{,}64\%$):} $<6$ picos R em \texttt{DII} ($109$), margem/RRI fora de $[0{,}22\,\text{s}; 2{,}50\,\text{s}]$ ($108$), sinal nulo/$<4{,}0\,\text{s}$ ($40$) e $>20\%$ nulos ($7$).
+\end{itemize}
+
+Todas as escolhas estruturais foram tomadas exclusivamente no piloto interno ($n=962$):
+\begin{itemize}
+    \item \textbf{Banda do Filtro Chebyshev II Fase Zero:} \texttt{0,5--40,0 Hz} (Oliveira, 2020) venceu dentro da margem de equivalência ($\Delta\text{F1}\le 3{,}0\,\text{p.p.}$) por ser $22\%\text{--}27\%$ mais rápida ($183{,}21\,\text{ms}$ vs. $224{,}17\,\text{ms}$ e $233{,}61\,\text{ms}$).
+    \item \textbf{Benchmark do SVD dos 6 Batimentos:} \texttt{eigh} na matriz de Gram $6\times 6$ atingiu $1{,}154\,\text{ms}$ por lote ($256$ exames) contra $15{,}578\,\text{ms}$ do \texttt{svd} completo --- \textbf{speedup de $13{,}49\times$} com erro máximo de cosseno em $\mathbf{v}_1$ de $1{,}19\times 10^{-7}$.
+    \item \textbf{Janela de Segmentação em $K=1$:} Janela fixa de $233$ amostras (Silvan 2026 / Geirnaert 2018) superou a janela adaptativa (Oliveira 2020) em F1 ($53{,}33\%$ vs. $45{,}83\%$) e velocidade ($63{,}6\,\text{ms}$ vs. $159{,}7\,\text{ms}$, $2{,}5\times$ mais rápida).
+\end{itemize}
+
+% =============================================================================
+\section{Estimação do Posto $r^*$ e Análise Estatística / Fisiológica (Fase 5)}
+\label{sec:fase5}
+% =============================================================================
+
+\subsection{Seleção do Posto Truncado $r^*$ no Treino}
+
+Seguindo a Seção~IV-A de Geirnaert et al. (2018), o posto truncado $r \in [2, 30]$ de $\mathbf{B} = \hat{\mathbf{U}}_{\text{time}}\hat{\mathbf{S}} \in \mathbb{R}^{233 \times r}$ foi estimado por \texttt{StratifiedGroupKFold} (5 dobras) estritamente nos $7.793$ exames de treino (Tabela~\ref{tab:rank_cv}).
+
+\begin{table}[htbp]
+\centering
+\caption{Evolução do desempenho de similaridade morfológica em função do posto truncado $r$ no 5-Fold CV do treino.}
+\label{tab:rank_cv}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}ccccX@{}}
+\toprule
+\textbf{Posto $r$} & \textbf{F1 Calibrado CV} & \textbf{AUC-PR Sim. CV} & \textbf{F1 Direto CV} & \textbf{Comportamento do Subespaço} \\
+\midrule
+$r = 2$ & $0{,}2667 \pm 0{,}0222$ & $0{,}2036 \pm 0{,}0173$ & $0{,}0077$ & Subajuste severo (captura apenas o QRS médio) \\
+$r = 5$ & $0{,}2922 \pm 0{,}0156$ & $0{,}2319 \pm 0{,}0287$ & $0{,}0626$ & Transição inicial (sem resolução fina da onda P) \\
+$r = 8$ & $0{,}5413 \pm 0{,}0269$ & $0{,}5275 \pm 0{,}0344$ & $0{,}4614$ & Salto abrupto ($+24{,}9$ p.p. F1): modos da onda P \\
+$r = 10$ & $\mathbf{0{,}6232 \pm 0{,}0336}$ & $0{,}6286 \pm 0{,}0462$ & $\mathbf{0{,}5658}$ & Platô ótimo inicial de separação morfológica \\
+\textbf{$\bm{r^* = 12}$} & $\mathbf{0{,}6137 \pm 0{,}0254}$ & $\mathbf{0{,}6388 \pm 0{,}0336}$ & $0{,}5244$ & \textbf{ESCOLHIDO (máximo AUC-PR de similaridade no K-Fold)} \\
+$r = 20$ & $0{,}5919 \pm 0{,}0182$ & $0{,}6159 \pm 0{,}0514$ & $0{,}4737$ & Início de degradação por inclusão de modos de ruído \\
+$r = 30$ & $0{,}5727 \pm 0{,}0141$ & $0{,}5733 \pm 0{,}0370$ & $0{,}4176$ & Sobreajuste (\emph{overfitting} de alta ordem) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Poder Discriminativo Univariado e Importância de Atributos}
+
+No Teste U de Mann-Whitney ($\alpha=0{,}01$), \textbf{60 dos 64 atributos} auditados rejeitaram $H_0$ (exceções apenas \texttt{geirnaert\_c\_rec\_10}, \texttt{geirnaert\_c\_rec\_11}, \texttt{DII\_v1\_skew} e \texttt{DII\_v1\_kurt}). A Tabela~\ref{tab:mann_whitney} resume os principais atributos e sua interpretação eletrofisiológica. Na análise de correlação de Pearson em \texttt{Geirnaert\_HRV\_Sim} ($15$ atributos), $28/105$ pares apresentaram $|r|\ge 0{,}70$ (máx. $0{,}9557$ entre descritores clássicos de HRV), enquanto os coeficientes $\mathbf{c}_{\text{rec}}$ são mutuamente ortogonais na base de treino.
+
+\begin{table}[htbp]
+\centering
+\caption{Principais atributos discriminativos no Teste U de Mann-Whitney ($\alpha=0{,}01$) e ganho médio no XGBoost 10-Fold.}
+\label{tab:mann_whitney}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}llccccX@{}}
+\toprule
+\textbf{Família} & \textbf{Atributo} & \textbf{Med. FA} & \textbf{Med. Não-FA} & \textbf{$r_{\text{rb}}$} & \textbf{Ganho XGB} & \textbf{Interpretação Eletrofisiológica} \\
+\midrule
+Geirn. Sim. & \texttt{geirnaert\_sim\_diff} & $-0{,}0072$ & $-0{,}1576$ & \textbf{+0,8547} & \textbf{9,44\%} & Diferença de similaridade FA vs. não-FA ($W=15$) \\
+Geirn. HRV & \texttt{hrv\_Cov\_dRR} & $0{,}2407$ & $0{,}0221$ & \textbf{+0,8301} & \textbf{58,40\%} & Covariância de $\Delta\text{RR}$ ($10{,}9\times$ maior na FA) \\
+Geirn. HRV & \texttt{hrv\_RMSSD\_s} & $0{,}1714\,\text{s}$ & $0{,}0211\,\text{s}$ & $+0{,}8009$ & 1,37\% & Variabilidade batimento-a-batimento ($8{,}1\times$) \\
+Geirn. HRV & \texttt{hrv\_pRR50} & $0{,}7500$ & $0{,}0000$ & $+0{,}7872$ & 1,24\% & Fração $|\Delta\text{RR}| > 50\,\text{ms}$ (75\% vs. 0\%) \\
+Geirn. HRV & \texttt{hrv\_toeplitz\_dist\_s} & $0{,}1018\,\text{s}$ & $0{,}0155\,\text{s}$ & $+0{,}7797$ & 1,14\% & Distância de Toeplitz (Alg. 1; $6{,}6\times$ maior na FA) \\
+Método A ($l$) & \texttt{DII\_asvc\_aa\_ratio} & $0{,}3456$ & $0{,}1457$ & \textbf{+0,7758} & \textbf{23,77\%} & Potência na banda de ondas $f$ ($3\text{--}9\,\text{Hz}$) pós-ASVC \\
+Geirn. Sim. & \texttt{geirnaert\_sim\_f\_FA} & $0{,}8587$ & $0{,}7338$ & $+0{,}7535$ & 1,23\% & Afinidade angular c/ os 15 protótipos FA mais próximos \\
+Método A ($l$) & \texttt{DII\_asvc\_res\_SC} & $0{,}1642$ & $0{,}0670$ & $+0{,}7274$ & 0,98\% & Concentração espectral atrial (DF: $3{,}52 \to 5{,}08\,\text{Hz}$) \\
+Método A ($i$) & \texttt{DII\_v1\_e\_P / P\_QRS} & $0{,}020 / 0{,}024$ & $0{,}043 / 0{,}056$ & $-0{,}417$ & 2,77 / 4,02\% & Queda de $52{,}3\%\text{--}56{,}9\%$ na energia da onda P \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Resultados de Classificação e Estudo de Ablação (Fase 6)}
+\label{sec:fase6}
+% =============================================================================
+
+\subsection{Taxonomia dos Paradigmas e Descrição das 19 Configurações de Atributos}
+\label{sec:taxonomia}
+
+Para isolar com rigor o ganho individual e sinérgico de cada fonte de informação (ritmo ventricular, subespaço populacional e morfologia atrial local), as \textbf{19 configurações de atributos} avaliadas na Fase~6 organizam-se em \textbf{três paradigmas experimentais distintos}, treinados em modelos separados (sem mesclar \texttt{Geirnaert} e \texttt{Método A} no mesmo vetor nesta bateria, a fim de manter a ablação comparativa justa):
+
+\begin{enumerate}
+    \item \textbf{Paradigma \texttt{Ritmo} (Controle — grupo \texttt{shared}, 3 configurações):}
+    Utiliza exclusivamente a dinâmica temporal dos $5$ intervalos R--R ($6$ picos R) da janela, sem qualquer informação morfológica da onda P ou das ondas $f$. Serve como linha de base para medir o quanto a morfologia reduz falsos positivos em outras arritmias.
+
+    \item \textbf{Paradigma \texttt{Geirnaert} (Subespaço Populacional — grupo \texttt{geirnaert\_2018}, 6 configurações):}
+    Implementa a formulação de Geirnaert et al. (2018) descrita na Seção~\ref{sec:geirnaert_math}. A partir do batimento representativo $\mathbf{x}_r \in \mathbb{R}^{233}$, aprende o subespaço populacional $\Dmodel$ ($r^*=12$) \textbf{dentro do treinamento do classificador} (via \texttt{GeirnaertFoldFeatureExtractor} no \texttt{Pipeline}, reajustado em cada dobra do 5-Fold e do \texttt{GridSearchCV}). Avalia três representações morfológicas (\texttt{c\_rec}, \texttt{c\_tilde} e \texttt{sim\_scores}), cada uma isolada (\texttt{g1}--\texttt{g3}) e combinada aos 12 descritores de ritmo/HRV de Geirnaert (\texttt{g4}--\texttt{g6}).
+
+    \item \textbf{Paradigma \texttt{Método A} (SVD Local por Exame — grupo \texttt{metodo\_A\_svd}, 10 configurações):}
+    Opera de forma \textbf{100\% autônoma sobre a matriz $6\times 233$ de cada exame individual}, sem depender de base populacional de treino $\Dmodel$. Extrai quatro blocos locais: \texttt{h} (espectro singular dos 6 batimentos), \texttt{i\_raw} (forma de onda bruta de $\mathbf{x}_r$), \texttt{i\_morph} (descritores morfológicos/espectrais de $\mathbf{x}_r$) e \texttt{l} (atividade atrial após cancelamento ventricular ASVC). Avalia cada bloco isoladamente, sua versão compacta (\texttt{svd\_all\_compact}) e as respectivas combinações com os $5$ RRIs brutos (prefixo \texttt{k\_rri\_*}).
+\end{enumerate}
+
+A Tabela~\ref{tab:catalogo19} detalha a composição exata, a dimensionalidade e o papel fisiológico/algébrico de cada uma das 19 configurações.
+
+\begin{table}[htbp]
+\centering
+\caption{Descrição detalhada das 19 configurações de atributos avaliadas na Fase~6, agrupadas por paradigma (canal único \texttt{DII}, $r^*=12$, $W=15$).}
+\label{tab:catalogo19}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\textwidth}{@{}llclX@{}}
+\toprule
+\textbf{Paradigma} & \textbf{Configuração} & \textbf{Atr.} & \textbf{Fórmula / Composição} & \textbf{Descrição Detalhada e Papel Fisiológico / Algébrico} \\
+\midrule
+\multirow{3}{*}{\textbf{Ritmo}}
+ & \texttt{a\_rri5} & 5 & $5$ RRIs brutos (s) & Sequência direta dos 5 intervalos R--R da janela; linha de base mínima de irregularidade ventricular. \\
+ & \texttt{a\_rri\_hist30} & 30 & Histograma de RRIs (30 bins) & Distribuição empírica dos intervalos R--R em 30 faixas (conforme Braz, 2025). \\
+ & \texttt{a\_hrv\_geirnaert} & 12 & \texttt{a\_rri5} + 7 HRV (Tab.~I) & 5 RRIs + $\text{AVRR}$, $\text{RMSSD}$, $\text{pRR50}$, $\text{Cov}(\Delta\text{RR})$, $\min(\text{RR})$, $\text{SD1}/\text{SD2}$ e Distância de Toeplitz (Alg.~1). \\
+\midrule
+\multirow{6}{*}{\textbf{Geirnaert}}
+ & \texttt{g1\_c\_rec} & 12 & $\mathbf{c}_{\text{rec}} = \hat{\mathbf{S}}^{-1}\hat{\mathbf{U}}_{\text{time}}^T \mathbf{x}_r$ & Só morfologia: 12 coordenadas diretas da projeção de $\mathbf{x}_r$ no subespaço populacional $\Dmodel$ ($r^*=12$). \\
+ & \texttt{g2\_c\_tilde\_norm} & 13 & $\tilde{\mathbf{c}}_{\text{rec}}$ ($12$) + $\varepsilon_{\text{proj}}$ ($1$) & Só morfologia: coeficientes normalizados com correção de sinal~\eqref{eq:ctilde} + erro relativo de reconstrução $\|\mathbf{x}_r - \mathbf{B}\mathbf{c}_{\text{rec}}\|_2/\|\mathbf{x}_r\|_2$. \\
+ & \texttt{g3\_sim\_scores} & 3 & $[f_{\text{NãoFA}}, f_{\text{FA}}, f_{\text{FA}}-f_{\text{NãoFA}}]$ & Só morfologia: média ponderada dos $W=15$ maiores produtos internos em $\tilde{\mathbf{c}}_{\text{rec}}$ por classe (com máscara de \texttt{patient\_id}). \\
+ & \texttt{g4\_hrv\_c\_rec} & 24 & \texttt{a\_hrv\_geirnaert} ($12$) + \texttt{g1} ($12$) & Fusão ritmo + subespaço direto: une HRV/Toeplitz às 12 coordenadas ortogonais $\mathbf{c}_{\text{rec}}$ (\textbf{1º lugar geral}). \\
+ & \texttt{g5\_hrv\_c\_tilde} & 25 & \texttt{a\_hrv\_geirnaert} ($12$) + \texttt{g2} ($13$) & Fusão ritmo + subespaço normalizado: HRV/Toeplitz somados a $\tilde{\mathbf{c}}_{\text{rec}}$ e ao erro relativo de projeção. \\
+ & \texttt{g6\_hrv\_sim\_scores} & 15 & \texttt{a\_hrv\_geirnaert} ($12$) + \texttt{g3} ($3$) & Formulação compacta da Seção~IV-A do artigo: HRV/Toeplitz + os 3 \emph{scores} de similaridade $\mathbf{f}^{(\text{new})}$. \\
+\midrule
+\multirow{10}{*}{\textbf{Método A}}
+ & \texttt{h\_svd\_svals} & 8 & Bloco \texttt{h} & Espectro singular da matriz $6\times 233$ do exame: 6 valores singulares normalizados ($\sigma_1\dots\sigma_6$), razão de energia $e_1$ e entropia singular (mede dispersão inter-batimentos). \\
+ & \texttt{i\_v1\_raw} & 233 & Bloco \texttt{i\_raw} & Forma de onda bruta do batimento representativo $\mathbf{x}_r$ ($233$ amostras temporais em \texttt{DII}, sem redução adicional). \\
+ & \texttt{i\_v1\_morph} & 15 & Bloco \texttt{i\_morph} & Descritores explícitos de $\mathbf{x}_r$: energias \texttt{P}, \texttt{QRS}, \texttt{STT}, razão $\text{P}/\text{QRS}$, amplitudes máximas/médias, largura do QRS, assimetria, curtose, taxa de cruzamento por zero e 4 bandas PSD ($0{,}5\text{--}40\,\text{Hz}$). \\
+ & \texttt{l\_asvc\_atrial} & 14 & Bloco \texttt{l} (ASVC) & Cancelamento ventricular por subtração do modo dominante: energias dos modos residuais $e_2\dots e_6$, energias residuais (total, P, STT), frequência dominante (\texttt{DF\_hz}), concentração espectral (\texttt{SC}), razão na banda $3\text{--}9\,\text{Hz}$ das ondas $f$ e curtose espectral. \\
+ & \texttt{svd\_all\_compact} & 37 & \texttt{h} ($8$) + \texttt{i\_morph} ($15$) + \texttt{l} ($14$) & Toda a morfologia local compacta do Método~A (sem ritmo e sem o vetor bruto de 233 amostras). \\
+ & \texttt{k\_rri\_h} & 13 & \texttt{a\_rri5} ($5$) + \texttt{h} ($8$) & Ablação: 5 RRIs brutos + espectro singular inter-batimentos. \\
+ & \texttt{k\_rri\_i\_raw} & 238 & \texttt{a\_rri5} ($5$) + \texttt{i\_raw} ($233$) & Ablação: 5 RRIs brutos + batimento representativo bruto $\mathbf{x}_r$ (\textbf{2º lugar geral}). \\
+ & \texttt{k\_rri\_i\_morph} & 20 & \texttt{a\_rri5} ($5$) + \texttt{i\_morph} ($15$) & Ablação: 5 RRIs brutos + descritores morfológicos/espectrais de $\mathbf{x}_r$ (foco na supressão da onda P). \\
+ & \texttt{k\_rri\_l} & 19 & \texttt{a\_rri5} ($5$) + \texttt{l} ($14$) & Ablação: 5 RRIs brutos + índices atriais de ondas $f$ ($3\text{--}9\,\text{Hz}$) pós-ASVC. \\
+ & \texttt{k\_rri\_svd\_compact} & 42 & \texttt{a\_rri5} ($5$) + \texttt{svd\_all\_compact} ($37$) & Modelo completo autônomo do Método~A: RRIs + \texttt{h} + \texttt{i\_morph} + \texttt{l} (\textbf{3º lugar geral} e $0/698$ FPs em normais). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Ranking Geral, Duelo de Classificadores e Achados da Ablação}
+\label{sec:ranking_fase6}
+
+Foram avaliados \textbf{219 treinamentos completos} sobre o conjunto de teste isolado ($n=1.943$: $185$ FA e $1.758$ não-FA): $171$ modelos no Regime~1 ($19$ configurações $\times 9$ classificadores com 5-Fold CV no treino) e $48$ buscas completas de \texttt{GridSearchCV} no Regime~2 ($6$ configurações selecionadas exclusivamente pelo F1 K-Fold no treino $\times 8$ classificadores). Os resultados consolidados encontram-se nas Tabelas~\ref{tab:ranking19} e~\ref{tab:clf9}.
+
+\begin{table}[htbp]
+\centering
+\caption{Ranking geral das 19 configurações de atributos (melhor modelo por configuração no conjunto de teste, $n=1.943$).}
+\label{tab:ranking19}
+\tiny
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}cllclcccccccr@{}}
+\toprule
+\textbf{Pos.} & \textbf{Paradigma} & \textbf{Configuração} & \textbf{Atr.} & \textbf{Melhor Modelo} & \textbf{CV F1} & \textbf{F1 Teste} & \textbf{AUC-PR} & \textbf{AUC-ROC} & \textbf{MCC} & \textbf{Sens.} & \textbf{Espec.} & \textbf{VPP} \\
+\midrule
+\textbf{1º} & \textbf{Geirnaert} & \textbf{\texttt{g4\_hrv\_c\_rec}} & \textbf{24} & \textbf{XGBoost (R2)} & 0,7764 & \textbf{0,7989} & \textbf{0,8668}$^\dagger$ & \textbf{0,9797}$^\dagger$ & \textbf{0,7775} & \textbf{81,62\%} & 97,61\% & 78,24\% \\
+\textbf{2º} & Método A & \texttt{k\_rri\_i\_raw} & 238 & LightGBM (R1) & 0,7724 & \textbf{0,7968} & 0,8623 & 0,9760 & 0,7752 & \textbf{81,62\%} & 97,55\% & 77,84\% \\
+\textbf{3º} & Método A & \texttt{k\_rri\_svd\_compact} & 42 & LightGBM (R2) & \textbf{0,8040} & \textbf{0,7966} & 0,8568 & 0,9794 & 0,7772 & 76,22\% & \textbf{98,41\%} & \textbf{83,43\%} \\
+4º & Geirnaert & \texttt{g5\_hrv\_c\_tilde} & 25 & LightGBM (R2) & 0,7794 & 0,7935 & 0,8658 & 0,9799 & 0,7719 & 78,92\% & 97,90\% & 79,78\% \\
+5º & Geirnaert & \texttt{g6\_hrv\_sim\_scores} & 15 & ExtraTrees (R2) & 0,7769 & 0,7841 & 0,8511 & 0,9769 & 0,7625 & \textbf{85,41\%} & 96,59\% & 72,48\% \\
+6º & Método A & \texttt{svd\_all\_compact} & 37 & XGBoost (R2) & 0,7806 & 0,7642 & 0,8231 & 0,9705 & 0,7395 & 76,22\% & 97,55\% & 76,63\% \\
+7º & Método A & \texttt{k\_rri\_i\_morph} & 20 & XGBoost (R1) & 0,6957 & 0,7273 & 0,7955 & 0,9672 & 0,6993 & 71,35\% & 97,38\% & 74,16\% \\
+8º & Método A & \texttt{i\_v1\_raw} & 233 & XGBoost (R1) & 0,6896 & 0,7049 & 0,7760 & 0,9565 & 0,6743 & 69,73\% & 97,04\% & 71,27\% \\
+9º & Método A & \texttt{k\_rri\_h} & 13 & LightGBM (R1) & 0,6798 & 0,6959 & 0,7362 & 0,9357 & 0,6644 & 77,30\% & 95,28\% & 63,27\% \\
+10º & Ritmo & \texttt{a\_hrv\_geirnaert} & 12 & LightGBM (R2) & 0,6925 & 0,6882 & 0,7158 & 0,9488 & 0,6589 & 80,54\% & 94,37\% & 60,08\% \\
+11º & Ritmo & \texttt{a\_rri5} & 5 & XGBoost (R1) & 0,6554 & 0,6717 & 0,6485 & 0,9369 & 0,6363 & 71,89\% & 95,56\% & 63,03\% \\
+12º & Método A & \texttt{k\_rri\_l} & 19 & XGBoost (R1) & 0,7234 & 0,6630 & 0,7420 & 0,9544 & 0,6290 & 64,32\% & 96,87\% & 68,39\% \\
+13º & Geirnaert & \texttt{g2\_c\_tilde\_norm} & 13 & LightGBM (R1) & 0,6290 & 0,6453 & 0,6433 & 0,9450 & 0,6107 & 76,22\% & 93,69\% & 55,95\% \\
+14º & Ritmo & \texttt{a\_rri\_hist30} & 30 & XGBoost (R1) & 0,6224 & 0,6442 & 0,6320 & 0,9305 & 0,6170 & 82,70\% & 92,21\% & 52,76\% \\
+15º & Geirnaert & \texttt{g1\_c\_rec} & 12 & XGBoost (R1) & 0,6261 & 0,6264 & 0,6509 & 0,9300 & 0,5879 & 61,62\% & 96,30\% & 63,69\% \\
+16º & Método A & \texttt{l\_asvc\_atrial} & 14 & SVM (R1) & 0,5889 & 0,5946 & 0,6069 & 0,9312 & 0,5690 & 83,24\% & 89,82\% & 46,25\% \\
+17º & Geirnaert & \texttt{g3\_sim\_scores} & 3 & RandomForest (R1) & 0,5543 & 0,5625 & 0,5712 & 0,9061 & 0,5147 & 63,24\% & 93,52\% & 50,65\% \\
+18º & Método A & \texttt{i\_v1\_morph} & 15 & RandomForest (R1) & 0,4480 & 0,5415 & 0,5440 & 0,8757 & 0,5064 & 47,57\% & 97,04\% & 62,86\% \\
+19º & Método A & \texttt{h\_svd\_svals} & 8 & XGBoost (R1) & 0,3786 & 0,3732 & 0,3103 & 0,7866 & 0,3003 & 48,11\% & 88,45\% & 30,48\% \\
+\bottomrule
+\multicolumn{13}{@{}l@{}}{\tiny $^\dagger$Recordes absolutos de ordenamento probabilístico: em \texttt{g4\_hrv\_c\_rec}, \texttt{LightGBM} atingiu \textbf{AUC-PR = 0,8819} (R1) e \textbf{AUC-ROC = 0,9807} (R2).}
+\end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Comparativo dos 9 classificadores (F1 no conjunto de teste; valores do Regime~2 \texttt{GridSearchCV} entre colchetes).}
+\label{tab:clf9}
+\tiny
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lccccccccr@{}}
+\toprule
+\textbf{Classificador} & \texttt{a\_rri5} & \texttt{a\_hrv} & \texttt{g4\_hrv\_c\_rec} & \texttt{g5\_hrv\_c\_tilde} & \texttt{g6\_hrv\_sim} & \texttt{svd\_compact} & \texttt{k\_rri\_svd} & \texttt{k\_rri\_i\_raw} & \textbf{Tempo R1} \\
+\midrule
+\textbf{LightGBM} & 0,6481 & 0,6833 [0,6882] & 0,7850 [0,7836] & 0,7922 [0,7935] & 0,7685 [0,7550] & 0,7507 [0,7560] & 0,7789 \textbf{[0,7966]} & \textbf{0,7968} & \textbf{8,43 s} \\
+\textbf{XGBoost} & \textbf{0,6717} & 0,6751 [0,6860] & 0,7872 \textbf{[0,7989]} & 0,7804 [0,7918] & 0,7716 [0,7707] & 0,7473 \textbf{[0,7642]} & 0,7744 [0,7833] & 0,7911 & 12,22 s \\
+\textbf{RandomForest} & 0,6634 & 0,6868 [0,6868] & 0,7358 [0,7556] & 0,7578 [0,7651] & 0,7792 [0,7788] & 0,7438 [0,7460] & 0,7624 [0,7603] & 0,7189 & 10,25 s \\
+\textbf{ExtraTrees} & 0,6420 & 0,6726 [0,6808] & 0,7359 [0,7393] & 0,7456 [0,7650] & 0,7662 \textbf{[0,7841]} & 0,6348 [0,7493] & 0,6319 [0,7548] & 0,6063 & \textbf{7,98 s} \\
+\textbf{SVM (Geirnaert)} & 0,6154 & 0,6430 [0,6218] & 0,7494 [0,7374] & \textbf{0,7672 [0,7672]} & 0,7522 [0,7550] & 0,7226 [0,7358] & 0,7670 [0,7637] & 0,6502 & 23,78 s \\
+\textbf{GradientBoosting} & 0,6204 & 0,6462 & 0,6969 & 0,6994 & 0,7517 & 0,7018 & 0,7465 & 0,6941 & 128,27 s \\
+\textbf{KNN} & 0,5882 & 0,6103 [0,6408] & 0,6417 [0,7214] & 0,6717 [0,7242] & 0,6895 [0,7348] & 0,6012 [0,6190] & 0,6302 [0,6681] & 0,6151 & 5,50 s \\
+\textbf{LogisticReg.} & 0,2757 & 0,5933 [0,6055] & 0,6434 [0,6470] & 0,6679 [0,6769] & \textbf{0,7216} [0,7164] & 0,6497 [0,6537] & 0,6588 [0,6574] & 0,4329 & 12,79 s \\
+\textbf{NaiveBayes} & 0,3805 & 0,6440 [0,6491] & 0,6601 [0,6587] & 0,6667 [0,6667] & 0,7093 [0,7110] & 0,4950 [0,4950] & 0,5331 [0,5331] & 0,4286 & \textbf{4,48 s} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Principais achados da ablação:}
+\begin{enumerate}
+    \item \textbf{Modelos lineares, \texttt{SVM} e distância beneficiam-se de \texttt{g5}/\texttt{g6}:} Em \texttt{g6\_hrv\_sim\_scores} ($15$ atributos), \texttt{LogisticRegression}, \texttt{NaiveBayes} e \texttt{KNN} saltam de $0{,}28\text{--}0{,}59$ para $0{,}71\text{--}0{,}73$; já o \texttt{SVM} com kernel RBF em \texttt{g5\_hrv\_c\_tilde} alcançou a \textbf{maior acurácia balanceada do estudo ($94{,}11\%$)}, com sensibilidade de $93{,}51\%$ e especificidade de $94{,}71\%$.
+    \item \textbf{Coordenadas diretas $\mathbf{c}_{\text{rec}}$ superam \emph{scores} agregados em \emph{Gradient Boosting}:} Fornecer diretamente os $12$ coeficientes $\mathbf{c}_{\text{rec}}$ (\texttt{g4\_hrv\_c\_rec}) a \texttt{XGBoost}/\texttt{LightGBM} preserva informação fina de fronteira não linear (\textbf{F1 = $0{,}7989$}, \textbf{AUC-PR = $0{,}8819$}) e dispensa busca de vizinhos na inferência.
+    \item \textbf{Ganhos reais do \texttt{GridSearchCV} sem vazamento:} Corrigiu a subcalibração de \texttt{ExtraTrees} ($+12{,}29$ p.p.), impulsionou \texttt{KNN} ($+7{,}97$ p.p.) e elevou o topo em \texttt{LightGBM} ($+1{,}77$ p.p.) e \texttt{XGBoost} ($+1{,}17$ p.p.).
+\end{enumerate}
+
+% =============================================================================
+\section{Análise Clínica de Erros e Trade-offs: 1 Derivação (\texttt{DII}) vs. 2 Derivações (\texttt{DII + V1})}
+\label{sec:erros}
+% =============================================================================
+
+\begin{table}[htbp]
+\centering
+\caption{Falsos positivos por subgrupo clínico no conjunto de teste ($1.758$ negativos e $185$ casos de FA).}
+\label{tab:erros_clinicos}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}lrrrrrc@{}}
+\toprule
+\textbf{Subgrupo Clínico (\texttt{AF = False})} & \textbf{Total} & \textbf{Só 5 RRIs} & \textbf{Só HRV} & \textbf{Geirn. \texttt{g4}} & \textbf{Mét. A comp.} & \textbf{Redução FPs} \\
+\midrule
+ECG Normal (\texttt{normal\_ecg = True}) & 698 & 15 (2,15\%) & 20 (2,87\%) & \textbf{2 (0,29\%)} & \textbf{0 (0,00\%)} & \textbf{$-$100,0\%} \\
+Outras 5 Arritmias/Bloqueios & 158 & 15 (9,49\%) & 14 (8,86\%) & \textbf{6 (3,80\%)} & \textbf{3 (1,90\%)} & \textbf{$-$80,0\%} \\
+Outros Achados Anormais & 902 & 48 (5,32\%) & 65 (7,21\%) & \textbf{34 (3,77\%)} & \textbf{25 (2,77\%)} & $-$47,9\% a $-$61,5\% \\
+\midrule
+\textbf{Total de FPs (em 1.758 Não-FA)} & \textbf{1.758} & 78 (4,44\%) & 99 (5,63\%) & \textbf{42 (2,39\%)} & \textbf{28 (1,59\%)} & $-$64,1\% a $-$71,7\% \\
+\emph{FA Detectados (VP / 185)} & \emph{185} & 133 (71,9\%) & 149 (80,5\%) & \textbf{151 (81,6\%)} & 141 (76,2\%) & +18 casos (\texttt{g4}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Síntese dos trade-offs entre operar em canal único (\texttt{DII}, $K=1$) e multi-canal (\texttt{DII + V1}, $K=2$).}
+\label{tab:tradeoffs}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Dimensão do Trade-off} & \textbf{1 Derivação (\texttt{DII}, $K=1$)} & \textbf{2+ Derivações (\texttt{DII + V1}, $K=2$)} \\
+\midrule
+\textbf{Aplicação \& Hardware} & Triagem populacional, \emph{wearables}, \emph{patches} e \emph{smartwatches} (sem eletrodo torácico). & Confirmação diagnóstica hospitalar (exige posicionamento precordial de \texttt{V1}). \\
+\textbf{Assinatura Atrial} & Forte na supressão da onda P ($-52{,}3\%$); atenua ondas $f$ finas (ASVC isolado: $-12{,}67$ p.p.). & Visão ortogonal dupla: onda P sinusal (\texttt{DII}) + ondas $f$ sobre o átrio direito (\texttt{V1}). \\
+\textbf{Erros: Normais vs. Patol.} & \textbf{0/698 FPs em normais} (Mét. A) e maior Sensib. ($81{,}62\%$) e AUC-PR ($0{,}8819$); VPP $78{,}2\%\text{--}83{,}4\%$. & 1/698 FP em normais e maior VPP diferencial ($86{,}67\%$; 22 FPs) em outras arritmias; Sensib. $76{,}88\%$. \\
+\textbf{Detecção QRS \& Custo} & Sem canal reserva contra artefato EMG, porém \textbf{$12\times$ menor (232 MB)} e \textbf{$18{,}6\times$ mais rápido (15,1 s)}. & Redundância espacial no Pan-Tompkins, mas $12\times$ mais pesado em disco (2.779 MB). \\
+\textbf{Álgebra do Subespaço} & \textbf{SVD 2D exata (Eckart-Young)}, base ortonormal, 1 posto $r^*=12$ ($24$ atrib.). & MLSVD 3D aproximada (Eq.~\ref{eq:mlsvd}), base não-ortogonal $\mathbf{B}$ (Eq.~\ref{eq:mlsvd_basis}), busca de 3 postos. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Conclusões e Próximos Passos}
+\label{sec:conclusoes}
+% =============================================================================
+
+\begin{enumerate}
+    \item \textbf{Viabilidade clínica de canal único (\texttt{DII}):} A ausência de \texttt{V1} foi compensada pela integração entre HRV/Toeplitz e o subespaço SVD populacional $\Dmodel$ ($r^*=12$) de Geirnaert et al. (2018), atingindo \textbf{F1 = $0{,}7989$}, \textbf{AUC-PR = $0{,}8819$} e \textbf{Sensibilidade = $81{,}62\%$} ($87{,}57\%$ em \texttt{g5\_hrv\_c\_tilde}), com \textbf{zero falsos positivos em ECGs normais} no Método~A compacto (\texttt{F1 = $0{,}7966$}).
+    \item \textbf{Conformidade metodológica integral:} Tanto a formulação 1-canal (Eq.~\ref{eq:svd_1lead}--\ref{eq:proj_1lead}) quanto a multi-canal MLSVD (Eq.~\ref{eq:mlsvd}--\ref{eq:proj_mlsvd}) estão implementadas e encapsuladas dentro do treinamento do classificador (\texttt{GeirnaertFoldFeatureExtractor}), sem vazamento de dados.
+    \item \textbf{Próximos experimentos prioritários:}
+    \begin{itemize}
+        \item \emph{Reexecução na base real com split 70/15/15:} Consolidar métricas dedicadas de Validação e Teste com \texttt{GridSearchCV} nos 9 classificadores.
+        \item \emph{Fusão híbrida em \texttt{DII} (\texttt{g4} + Método A = 61 atrib.):} Unir a geometria populacional da onda P ($\mathbf{c}_{\text{rec}}$) à energia local de ondas $f$ pós-ASVC (\texttt{l\_asvc\_atrial}) visando romper $\text{F1} > 0{,}82$ em 1 derivação.
+        \item \emph{Calibração de limiar ($\tau^*$) na validação:} Explorar o AUC-PR recorde ($0{,}8819$) para elevar simultaneamente F1 e VPP.
+        \item \emph{Experimento MLSVD multi-derivação (\texttt{PESQUISA\_LEADS="DII,V1"}):} Acionar a Eq.~\eqref{eq:mlsvd}--\eqref{eq:proj_mlsvd} sobre a CODE-15\% para quantificar o ganho real do subespaço tensorial 3D.
+    \end{itemize}
+\end{enumerate}
+
+\end{document}

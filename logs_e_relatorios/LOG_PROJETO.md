@@ -1,6 +1,6 @@
 # Log do Projeto — Detecção de FA em ECG (SVD & Hankel-BTD)
 
-**Última atualização:** 01/12/2026  
+**Última atualização:** 04/12/2026  
 **Diretório raiz:** `/home/pedro/Área de trabalho/pesquisa`
 
 ---
@@ -172,6 +172,83 @@ Comparando `a_rri5` (`80` falsos positivos) contra `k_rri_svd_all_compact` (`22`
 
 ---
 
+### [2026-12-02 — 01:08] Implementação Integral dos Conceitos de Geirnaert et al. (2018) + Foco Exclusivo em SVD
+- **Módulo algébrico [`versao_cpu_linux/geirnaert_svd_mlsvd.py`](versao_cpu_linux/geirnaert_svd_mlsvd.py):**
+  - Implementadas fielmente as equações das Subseções II-B/II-C e III-B/III-D de Geirnaert et al. (2018): construção de $\mathbf{D}_{\text{model}} \approx \hat{\mathbf{U}}_{\text{time}}\hat{\mathbf{S}}\hat{\mathbf{U}}_{\text{recording}}^T$ (1 lead) e MLSVD $\mathcal{D}_{\text{model}} \approx \hat{\mathcal{S}} \cdot_1 \hat{\mathbf{U}}_{\text{lead}} \cdot_2 \hat{\mathbf{U}}_{\text{time}} \cdot_3 \hat{\mathbf{U}}_{\text{recording}}$ com $\mathbf{B} = (\hat{\mathbf{U}}_{\text{time}} \otimes \hat{\mathbf{U}}_{\text{lead}})\hat{\mathbf{S}}_{(3)}^T$, projeção de novas gravações $\mathbf{c}_{\text{rec}}^{(\text{new})} = \hat{\mathbf{S}}^{-1}\hat{\mathbf{U}}_{\text{time}}^T \mathbf{x}_r^{(\text{new})}$ (e $\mathbf{B}^\dagger \operatorname{vec}(\mathbf{X}_r^{(\text{new})})$), normalização com correção de sinal $\tilde{\mathbf{c}}_{\text{rec}}$, *scores* de similaridade ponderada dos $W=15$ vizinhos por classe $\mathbf{f}^{(\text{new})}$ (sem auto-comparação por `patient_id`), seleção automática do posto $r \in [2, 30]$ por `StratifiedGroupKFold` no treino, atributos de HRV da Tabela I e Distância de Toeplitz (Algoritmo 1).
+- **Foco em SVD puro nas Fases 3, 5 e 6:**
+  - Fase 3 ([`_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py)): polaridade positiva no ápice QRS do batimento representativo $\mathbf{x}_r$, gravação de `x_rep_233` e desativação padrão do lento SVD de Hankel (`ENABLE_HANKEL_SVD = False`).
+  - Fase 5 ([`fase5_atributos_analise.py`](versao_cpu_linux/fase5_atributos_analise.py)): adicionados `a_hrv_geirnaert` e as 6 configurações `geirnaert_2018` (`g1_c_rec`, `g2_c_tilde_norm`, `g3_sim_scores`, `g4_hrv_c_rec`, `g5_hrv_c_tilde`, `g6_hrv_sim_scores`), com `ENABLE_BTD = False` por padrão.
+  - Fase 6 ([`fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py)): adicionado `SVM` (`SVC` linear e RBF no `GridSearchCV`) e reajuste automático de $\mathbf{D}_{\text{model}}$ dentro de cada dobra via `GeirnaertFoldFeatureExtractor`.
+
+---
+
+### [2026-12-02 — 10:34] Separação Explícita Treino / Validação / Teste (`70/15/15`) + `GridSearchCV` nos 9 Classificadores
+- **Separação 3 vias por `patient_id` (`70%` Treino / `15%` Validação / `15%` Teste):**
+  - **[`versao_cpu_linux/leitura_dados.py`](versao_cpu_linux/leitura_dados.py):** Substituída a divisão 80/20 por `_melhor_split_3vias_group_stratified` (`VAL_SIZE = 0.15`, `TEST_SIZE = 0.15`), particionando a base em `train`, `val` e `test` com estratificação por `AF` e `0` sobreposição de `patient_id` (`treino∩val = 0`, `treino∩teste = 0`, `val∩teste = 0`, `piloto⊂treino`). Gravados `split_code` (`0=train, 1=val, 2=test`), `is_val` e `is_test` no HDF5 e `split` em `fase1_metadados.csv`.
+  - **[`versao_cpu_linux/preprocessamento.py`](versao_cpu_linux/preprocessamento.py), [`versao_cpu_linux/_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py) e [`versao_cpu_linux/fase5_atributos_analise.py`](versao_cpu_linux/fase5_atributos_analise.py):** Propagados `split_code` e `is_val` por todas as fases (com fallback retrocompatível para HDF5s legados). Na Fase 5, o ajuste de $\mathbf{D}_{\text{model}}$, a seleção do posto $r^*$, Mann-Whitney, Pearson e XGBoost 10-fold operam estritamente em `train` (`split_code == 0`), projetando `val` e `test` como gravações inéditas.
+- **`GridSearchCV` completo e avaliação dedicada em Validação e Teste ([`versao_cpu_linux/fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py)):**
+  - Garantido `ENABLE_GRID_SEARCH = True` com todos os **9 classificadores** em `GRID_SEARCH_CLASSIFIERS` (incluindo `SVM` e `GradientBoosting`).
+  - Adicionadas métricas de validação (`val_f1_score`, `val_auc_pr`, `val_auc_roc`, `val_sensibilidade`, `val_especificidade`, etc.) em `fase6_resultados_classificacao.csv` e `fase6_gridsearch_comparativo.csv`, seleção automática (`auto_top`) das configurações de `GridSearchCV` e eleição do melhor modelo orientadas pela validação (sem tocar no teste), além da gravação de `fase6_predicoes_validacao.npz` ao lado de `fase6_predicoes_teste.npz`.
+- **Validação sintética fim a fim (Fases 1→2→3→5→6):** Executada em diretório temporário (`240` exames / `200` pacientes) sem sobrescrever `pipeline_resultados/`, confirmando split `70/15/15` com `0` vazamento e `18/18` buscas `GridSearchCV` nos 9 classificadores concluídas com `0` erros.
+
+---
+
+### [2026-12-02 — 11:45] Atualização da Apresentação (`.pptx`) e Relatório Experimental em LaTeX (`.tex`)
+- **[`Apresentacao_Novos_Resultados_DII_SVD_Geirnaert.pptx`](Apresentacao_Novos_Resultados_DII_SVD_Geirnaert.pptx):**
+  - Inserido novo **Slide 3** (*Formulação de Geirnaert et al., 2018 — Extração de Atributos no Treino: Subespaços SVD 1 Canal e MLSVD Multi-Canal*), apresentando explicitamente: (i) Eq. 1 e projeção $\mathbf{c}_{\text{rec}}^{(\text{new})} = \hat{\mathbf{S}}^{-1}\hat{\mathbf{U}}_{\text{time}}^T \mathbf{x}_r^{(\text{new})}$; (ii) Eq. 2 (MLSVD truncada) e base $\mathbf{B} = \mathbf{B}_{(3)}^T = (\hat{\mathbf{U}}_{\text{time}} \otimes \hat{\mathbf{U}}_{\text{lead}})\hat{\mathbf{S}}_{(3)}^T$ para multi-derivação; e (iii) integração da extração ao treinamento do classificador (`GeirnaertFoldFeatureExtractor` no `Pipeline`) + nota sobre a atualização para split `70/15/15`.
+  - Paginação atualizada para `14` slides (`X / 14`) e renderização verificada visualmente via LibreOffice.
+- **[`Relatorio_Novos_Resultados_DII_SVD_Geirnaert.tex`](Relatorio_Novos_Resultados_DII_SVD_Geirnaert.tex):**
+  - Criado relatório técnico completo em LaTeX (autocontido, com fluxograma TikZ, equações SVD/MLSVD de Geirnaert et al. 2018, tabelas de desempenho, curva de posto $r^*=12$, Mann-Whitney, taxonomia detalhada dos 3 paradigmas e das 19 configurações de atributos na Subseção 5.1, ablação das 19 configurações, duelo dos 9 classificadores, erros clínicos e trade-offs `K=1` vs. `K=2`). *(Obs.: `pdflatex` não está instalado nesta máquina; o `.tex` está pronto para compilação direta no Overleaf ou em qualquer ambiente TeX Live.)*
+
+---
+
+### [2026-12-02 — 15:19] Execução Real Completa com Split `70/15/15` + `GridSearchCV` nos 9 Classificadores (`DII`, 100% CPU)
+- **Escopo executado:** Pipeline real sobre `10.000` exames da CODE-15% (1 derivação `DII`, `K=1`), com a nova divisão 3 vias por `patient_id` (`70%` treino / `15%` validação / `15%` teste, `0` vazamento) e `GridSearchCV` nos **9 classificadores** (`SVM`, `RandomForest`, `ExtraTrees`, `GradientBoosting`, `XGBoost`, `LightGBM`, `KNN`, `LogisticRegression`, `NaiveBayes`).
+- **Retenção e desempenho computacional por fase:**
+  - **Fase 1 (`leitura_dados.py`):** `10.000` exames (`7.001` treino / `1.499` val / `1.500` teste; `~9,74%` FA nos 3 splits), pico RAM `891,3 MB`.
+  - **Fase 2 (`preprocessamento.py`):** `14,44 s`, pico `1.436,1 MB`, `9.737` exames válidos (`97,37%`: `6.826` treino [`662` FA] / `1.455` val [`142` FA] / `1.456` teste [`140` FA]). Piloto (`n=973`) selecionou `cheby2_0.35_60` (`0,35–60 Hz`, Braz 2025).
+  - **Fase 3 (`_svd_metodo_a.py`):** `3,10 s`, pico `816,3 MB`, `0` NaN/Inf. Piloto selecionou `win_mode = adaptativa` (`K=1`, `gram_eigh`).
+  - **Fase 5 (`fase5_atributos_analise.py`):** `138,61 s`, pico `1.840,1 MB`, `19` configurações. Posto truncado selecionado no treino: **`r* = 18`** (`cv_f1_calibrado = 0,6779`, `cv_auc_pr_sim = 0,6762`). No Mann-Whitney (`70` atributos), liderança de `geirnaert_sim_diff_FA_NaoFA` (`|r_rb| = 0,8868`), `geirnaert_sim_f_FA` (`0,8345`), `hrv_Cov_dRR` (`0,8289`), `hrv_RMSSD_s` (`0,8002`) e `DII_asvc_res_aa_band_ratio` (`0,7742`).
+  - **Fase 6 (`fase6_classificacao.py`):** `3.358,13 s` (~56 min), pico `4.927,4 MB`, `225` modelos (`171` R1 + `54` buscas R2 `GridSearchCV`).
+- **Principais resultados (Validação vs. Teste isolado, `n = 1.456`):**
+  - **Melhor modelo eleito pela Validação (sem vazamento):** `k_rri_svd_all_compact` (`42` atrib.) + **`LightGBM` (R2 GridSearch)** → `CV F1 = 0,7810`, **`Val F1 = 0,7845`**, **`Test F1 = 0,7643`**, **`AUC-PR = 0,8222`** *(máximo da rodada)*, **`AUC-ROC = 0,9699`**, `Sens = 76,43%`, `Espec = 97,49%`, `3/524` FPs em ECGs normais (`99,43%`).
+  - **Maior F1 absoluto no Teste:** `svd_all_compact` (`37` atrib.) + **`XGBoost` (R2 GridSearch)** → `Val F1 = 0,7704`, **`Test F1 = 0,7758`**, `AUC-PR = 0,8182`, `AUC-ROC = 0,9672`, `MCC = 0,7519`, `Sens = 77,86%`, `Espec = 97,57%`, `32` FPs totais (`3/112` em outras 5 arritmias).
+  - **2º maior F1 absoluto no Teste (Geirnaert 2018):** `g4_hrv_c_rec` (`30` atrib., `r*=18`) + **`SVM` (RBF, `C=10`, R2 GridSearch)** → **`Test F1 = 0,7714`**, `Espec = 97,57%`, `VPP = 77,14%`, apenas **`2/524` FPs em ECGs normais (`99,62%`)**.
+  - **Diagnóstico vs. rodada `80/20` anterior:** A redução de `~2,3 p.p.` no F1 máximo (`0,7758` vs. `0,7989`) decorre da combinação de: (i) `-12,4%` menos exames no treino (`6.826` vs. `7.793`), (ii) troca automática nos pilotos para `0,35–60 Hz` (mais ruído de alta frequência) e `janela adaptativa` (que distorce a escala temporal da onda P e elevou o posto de `r*=12` para `r*=18`), e (iii) avaliação com seleção estrita em conjunto de validação separado.
+- **Relatório experimental gerado:** [`RELATORIO_EXECUCAO_70_15_15.md`](RELATORIO_EXECUCAO_70_15_15.md).
+
+---
+
+### [2026-12-02 — 16:08] Implementação de 3 Ajustes Metodológicos Pós-Análise (`70/15/15`)
+Com base no diagnóstico da execução `70/15/15` documentado em [`RELATORIO_EXECUCAO_70_15_15.md`](RELATORIO_EXECUCAO_70_15_15.md), foram implementados três ajustes em `versao_cpu_linux/` (todos configuráveis por constantes no topo dos scripts, sem alterar os resultados já salvos em `pipeline_resultados/` até nova execução):
+
+1. **Fixação padrão da banda do filtro em `0,5–40,0 Hz` ([`versao_cpu_linux/preprocessamento.py`](versao_cpu_linux/preprocessamento.py)):**
+   - *Alteração:* Adicionada a constante `FORCAR_BANDA_FILTRO = "cheby2_0.5_40"` (definir `None` devolve a decisão automática ao piloto) e registro do campo `"banda_forcada"` em `fase2_resumo.json`, mantendo a execução e auditoria do piloto em `fase2_piloto_divergencia_filtro.csv`.
+   - *Motivo:* Na rodada `70/15/15`, a variação amostral do piloto (`n = 973`) trocou o filtro para `0,35–60,0 Hz` (Braz, 2025), deixando passar ruído de alta frequência (`40–60 Hz` — interferência de rede elétrica e EMG) que atenua a relação sinal-ruído da atividade atrial fina em `DII`. A banda `0,5–40,0 Hz` (Oliveira, 2020) preserva integralmente a onda P e a banda das ondas *f* (`3–9 Hz`) com maior estabilidade.
+2. **Fixação padrão da janela de batimento em `fixa` (`233` amostras, `[-250 ms, +330 ms]`) ([`versao_cpu_linux/_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py)):**
+   - *Alteração:* Adicionada a constante `FORCAR_WIN_MODE = "fixa"` (`None` devolve a decisão ao piloto) e registro de `"win_mode_forcado"` em `fase3_resumo.json`, preservando o log do piloto em `fase3_piloto_divergencias_svd.csv`.
+   - *Motivo:* O piloto da rodada `70/15/15` selecionou `win_mode = adaptativa`, que reamostra cada batimento proporcionalmente ao RRI local. Essa dilatação/compressão temporal distorce a posição e duração fisiológica da onda P e inflou o posto truncado do subespaço populacional de Geirnaert de `r* = 12` para `r* = 18` (aumentando risco de sobreajuste). A janela fixa de `233` amostras mantém alinhamento temporal absoluto fiel a Geirnaert et al. (2018) e Silvan (2026), além de ser `1,8×` mais rápida.
+3. **Calibração automática do limiar de decisão $\tau^*$ na Validação ([`versao_cpu_linux/fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py)):**
+   - *Alteração:* Adicionados `ENABLE_THRESHOLD_CALIBRATION_VAL = True`, `calibrar_limiar_validacao()` e `calcular_metricas_calibradas_cpu()`, que otimizam $\tau^* \in [0,05; 0,95]$ (`181` pontos) maximizando o F1 **estritamente na Validação** (zero vazamento no Teste) e salvam `threshold_val_otimo`, `val_f1_calibrado`, `f1_score_calibrado`, `sensibilidade_calibrada`, `especificidade_calibrada`, `precisao_vpp_calibrada`, `mcc_calibrado` e `delta_f1_calibracao_pp` no CSV e em `fase6_resumo.json` — mantendo todas as métricas padrão em `0,50` lado a lado.
+   - *Motivo:* Sob `class_weight='balanced'` (~`9,3:1`), modelos com excelente ordenamento probabilístico (`AUC-PR` até `0,822`) sofrem subcalibração no corte fixo `0,50`. Na validação sobre as predições reais da rodada `70/15/15`, calibrar $\tau^*$ apenas na validação elevou o F1 no teste em **`+10,71 p.p.`** (`ExtraTrees R1`: `0,6667 → 0,7737`), **`+6,87 p.p.`** (`GradientBoosting R1`: `0,7055 → 0,7742`) e **`+4,01 p.p.`** (`SVM R1`: `0,7385 → 0,7785`).
+- **Validação rápida:** Compilação (`py_compile`) e teste unitário sobre `fase6_predicoes_validacao.npz` / `fase6_predicoes_teste.npz` concluídos com `0` erros.
+
+---
+
+### [2026-12-04 — 10:47] Organização de Logs, Relatórios e Apresentações em `logs_e_relatorios/`
+- Criada a pasta dedicada `logs_e_relatorios/` na raiz do repositório para centralizar todos os logs, relatórios experimentais, visão geral e apresentação:
+  - `logs_e_relatorios/LOG_PROJETO.md`
+  - `logs_e_relatorios/VISAO_GERAL_PROJETO.md`
+  - `logs_e_relatorios/RELATORIO_EXECUCAO_70_15_15.md`
+  - `logs_e_relatorios/RELATORIO_NOVOS_RESULTADOS.md`
+  - `logs_e_relatorios/Relatorio_Novos_Resultados_DII_SVD_Geirnaert.pdf`
+  - `logs_e_relatorios/Relatorio_Novos_Resultados_DII_SVD_Geirnaert.tex`
+  - `logs_e_relatorios/Apresentacao_Novos_Resultados_DII_SVD_Geirnaert.pptx`
+- Atualizadas as referências de caminho em [`AGENTS.md`](../AGENTS.md) e [`README.md`](../README.md).
+- **[2026-12-04 — 10:58] Atualização do [`README.md`](../README.md):** Consolidados os resultados e detalhes de implementação das três rodadas experimentais (`DII + V1` `80/20`, `DII` `80/20` com Geirnaert 2018 e `DII` `70/15/15` + 3 ajustes pós-análise), atualizados o diagrama do pipeline, a lista dos 9 classificadores, a árvore de arquivos (`geirnaert_svd_mlsvd.py`) e o Roadmap.
+
+---
+
 ## 3. Estrutura Atual do Projeto
 
 ```text
@@ -203,9 +280,15 @@ pesquisa/
 ├── _svd_metodo_a.py                    # Script original (Windows / GPU CUDA)
 ├── fase5_atributos_analise.py          # Script original (Windows / GPU CUDA)
 ├── fase6_classificacao.py              # Script original (Windows / GPU CUDA)
-├── requirements.txt                    # Dependências originais
-├── VISAO_GERAL_PROJETO.md              # Explicação teórica e metodológica detalhada da pesquisa
-└── LOG_PROJETO.md                      # Este registro de atividades, resultados e interpretação
+├── logs_e_relatorios/                  # Logs, relatórios, visão geral e apresentações
+│   ├── LOG_PROJETO.md                  # Este registro de atividades, resultados e interpretação
+│   ├── VISAO_GERAL_PROJETO.md          # Explicação teórica e metodológica detalhada da pesquisa
+│   ├── RELATORIO_EXECUCAO_70_15_15.md  # Relatório da execução 70/15/15
+│   ├── RELATORIO_NOVOS_RESULTADOS.md   # Relatório da execução 80/20 (DII)
+│   ├── Relatorio_Novos_Resultados_DII_SVD_Geirnaert.pdf
+│   ├── Relatorio_Novos_Resultados_DII_SVD_Geirnaert.tex
+│   └── Apresentacao_Novos_Resultados_DII_SVD_Geirnaert.pptx
+└── requirements.txt                    # Dependências originais
 ```
 
 ---

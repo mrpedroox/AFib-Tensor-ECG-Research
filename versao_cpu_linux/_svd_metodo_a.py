@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-FASE 3 (Versão Linux 100% CPU) — Método A (SVD) e Batimento Representativo (para o Método C)
+FASE 3 (Versão Linux 100% CPU) — Compressão em Batimento Representativo via SVD
+e Extração de Atributos Morfológicos/Espectrais em 1 Derivação (Padrão: DII, K=1)
 
-Pesquisa: Detecção de Fibrilação Atrial a Partir de ECG Usando a Decomposição
-          Tensorial BTD com Batimentos Representativos
+Referência central:
+- Geirnaert et al. (2018), "Tensor-based ECG Signal Processing Applied to Atrial
+  Fibrillation Detection" (Subseção II-A: compressão dos batimentos alinhados em
+  um único batimento representativo x_r ∈ R^233 de norma unitária e pico R positivo).
 
-Adaptação Linux / CPU:
-- Álgebra linear batelada multi-core em CPU via BLAS/LAPACK (OpenBLAS/MKL no PyTorch CPU):
-  SVD completo, decomposição espectral da matriz de Gram 6x6 (eigh) e SVD randomizado (Halko et al., 2011).
-- Cronometragem síncrona de alta precisão via time.perf_counter() e gestão enxuta de memória RAM.
+Adaptação Linux / CPU (Modo K=1 — apenas DII):
+- Álgebra linear batelada multi-core em CPU via BLAS/LAPACK (PyTorch CPU).
+- Opera estritamente sobre a derivação configurada em DEFAULT_LEADS = ('DII',) (K=1).
 - Zero dependências de GPU/CUDA ou pin_memory().
 """
 
@@ -59,6 +61,18 @@ ALIGN_MAX_LAG_SMP = int(round(ALIGN_MAX_LAG_MS * 1e-3 * FS_HZ))  # ±16 amostras
 
 # Derivação(ões) selecionadas para o Método A (modo padrão K=1: apenas DII)
 SELECTED_LEADS = DEFAULT_LEADS
+
+# Fixação opcional do modo de janela de batimento após auditoria do piloto:
+# - "fixa" (PADRÃO): fixa a janela [-250 ms, +330 ms] (233 amostras, Silvan 2026 / Geirnaert 2018),
+#   preservando a escala temporal absoluta da onda P e evitando que a reamostragem proporcional ao
+#   RRI da janela adaptativa distorça a morfologia atrial e infle o posto r* de D_model (12 -> 18).
+# - None: delega a decisão automaticamente ao ensaio piloto interno ao treino.
+FORCAR_WIN_MODE: str | None = "fixa"
+
+# Foco atual: SVD de batimentos + subespaço de Geirnaert et al. (2018).
+# False (PADRÃO): desativa o lento SVD de Hankel (bloco j, ~92% do tempo da Fase 3 e menor F1).
+# Altere para True caso queira reativar o bloco j_hankel_svd em estudos futuros com Hankel-BTD.
+ENABLE_HANKEL_SVD = False
 
 # Parâmetros do SVD da matriz de Hankel (configuração j)
 HANKEL_TOP_Q = 20          # Top-q valores singulares extraídos
@@ -176,24 +190,46 @@ def alinhar_batimentos_correlacao_cruzada(
 # SVD DE BATIMENTOS (3 ALGORITMOS EM CPU PARA BENCHMARK E EXTRAÇÃO)
 # =============================================================================
 
-def _corrigir_polaridade_e_normalizar_v1(v1: torch.Tensor) -> torch.Tensor:
-    idx_abs = v1.abs().argmax(dim=-1, keepdim=True)
-    val_at_abs = v1.gather(-1, idx_abs)
-    sign = torch.where(val_at_abs < 0.0, -torch.ones_like(val_at_abs), torch.ones_like(val_at_abs))
+def _corrigir_polaridade_e_normalizar_v1(
+    v1: torch.Tensor, r_pos: torch.Tensor | None = None
+) -> torch.Tensor:
+    """
+    Garante polaridade positiva do pico R e norma L2 unitária no batimento representativo x_r
+    (Geirnaert et al., 2018, Subseções II-A e III-A: 'ensured that the sign of the R-peak is positive').
+    v1: shape (N, K, W). r_pos opcional: shape (N,).
+    """
+    W = v1.shape[-1]
+    if r_pos is not None:
+        t_idx = torch.arange(W, device=v1.device)[None, None, :]
+        rp = r_pos[:, None, None]
+        qrs_mask = (t_idx >= (rp - 12)) & (t_idx <= (rp + 12))
+        v_qrs_abs = torch.where(qrs_mask, v1.abs(), torch.full_like(v1, -1.0))
+        qrs_max, idx_qrs = v_qrs_abs.max(dim=-1, keepdim=True)
+        idx_glob = v1.abs().argmax(dim=-1, keepdim=True)
+        idx_ref = torch.where(qrs_max > 1e-6, idx_qrs, idx_glob)
+    else:
+        idx_ref = v1.abs().argmax(dim=-1, keepdim=True)
+
+    val_at_ref = v1.gather(-1, idx_ref)
+    sign = torch.where(val_at_ref < 0.0, -torch.ones_like(val_at_ref), torch.ones_like(val_at_ref))
     v1_corr = v1 * sign
     return v1_corr / v1_corr.norm(dim=-1, keepdim=True).clamp(min=1e-12)
 
 
 @torch.no_grad()
-def beat_svd_completo(Pa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def beat_svd_completo(
+    Pa: torch.Tensor, r_pos: torch.Tensor | None = None
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     U, S, Vh = torch.linalg.svd(Pa, full_matrices=False)
-    v1_tilde = _corrigir_polaridade_e_normalizar_v1(Vh[..., 0, :])
+    v1_tilde = _corrigir_polaridade_e_normalizar_v1(Vh[..., 0, :], r_pos=r_pos)
     u1 = U[..., :, 0]
     return S, v1_tilde, u1
 
 
 @torch.no_grad()
-def beat_svd_gram_eigh(Pa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def beat_svd_gram_eigh(
+    Pa: torch.Tensor, r_pos: torch.Tensor | None = None
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     G = torch.matmul(Pa, Pa.transpose(-1, -2))
     eigvals, U = torch.linalg.eigh(G)
     eigvals = eigvals.clamp(min=0.0).flip(dims=[-1])
@@ -201,13 +237,13 @@ def beat_svd_gram_eigh(Pa: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, to
     S = torch.sqrt(eigvals)
     u1 = U[..., :, 0]
     v1_raw = torch.matmul(u1.unsqueeze(-2), Pa).squeeze(-2)
-    v1_tilde = _corrigir_polaridade_e_normalizar_v1(v1_raw)
+    v1_tilde = _corrigir_polaridade_e_normalizar_v1(v1_raw, r_pos=r_pos)
     return S, v1_tilde, u1
 
 
 @torch.no_grad()
 def beat_svd_power_iter(
-    Pa: torch.Tensor, n_iters: int = POWER_ITER_STEPS
+    Pa: torch.Tensor, n_iters: int = POWER_ITER_STEPS, r_pos: torch.Tensor | None = None
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     G = torch.matmul(Pa, Pa.transpose(-1, -2))
     u = torch.full(Pa.shape[:-1], 1.0 / math.sqrt(Pa.shape[-2]), device=Pa.device, dtype=Pa.dtype)
@@ -216,7 +252,7 @@ def beat_svd_power_iter(
         u = u_next / u_next.norm(dim=-1, keepdim=True).clamp(min=1e-12)
     v1_raw = torch.matmul(u.unsqueeze(-2), Pa).squeeze(-2)
     sigma1 = v1_raw.norm(dim=-1)
-    v1_tilde = _corrigir_polaridade_e_normalizar_v1(v1_raw)
+    v1_tilde = _corrigir_polaridade_e_normalizar_v1(v1_raw, r_pos=r_pos)
     return sigma1, v1_tilde, u
 
 
@@ -605,43 +641,6 @@ def executar_benchmarks_svd_cpu(
 
     beat_method = "gram_eigh" if (t_bgram < t_bsvd and err_v_gram < 1e-4) else "svd"
 
-    # --- 2) Benchmark SVD da matriz de Hankel (top-20 valores singulares) ---
-    n_hank_b = min(BENCH_HANKEL_N, n_avail)
-    sig_h = sig_k2[:n_hank_b]
-    rp_h = r_peaks_sample[:n_hank_b]
-    r0_h = rp_h[:, 0]
-    len_h = (rp_h[:, -1] - r0_h + 1).clamp(min=40)
-    order_h = torch.argsort(len_h)
-    n_sub = min(32, n_hank_b)
-    start_m = max(0, n_hank_b // 2 - n_sub // 2)
-    mid_slice = order_h[start_m : start_m + n_sub]
-    L_sub = len_h[mid_slice]
-    L_max = int(L_sub.max().item())
-    t_g = torch.arange(L_max, device=device)[None, :]
-    g_p = (r0_h[mid_slice, None] + t_g).clamp(0, sig_h.shape[1] - 1)
-    seg_sub = (
-        sig_h[mid_slice].gather(1, g_p.unsqueeze(2).expand(n_sub, L_max, k_sel))
-        * (t_g < L_sub[:, None]).unsqueeze(2)
-    ).permute(0, 2, 1).contiguous()
-    H_bench, _ = construir_hankel_lote(seg_sub, L_sub)
-
-    t_hsvd, Sh_svd = _cronometrar(lambda: hankel_svdvals_completo(H_bench, HANKEL_TOP_Q))
-    t_hgram, Sh_gram = _cronometrar(lambda: hankel_svdvals_gram_eigh(H_bench, HANKEL_TOP_Q))
-    t_hrsvd, Sh_rsvd = _cronometrar(lambda: hankel_svdvals_randomizado(H_bench, HANKEL_TOP_Q))
-
-    err_hg_mean = ((Sh_gram - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).mean().item()
-    err_hg_max = ((Sh_gram - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).max().item()
-    err_hr_mean = ((Sh_rsvd - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).mean().item()
-    err_hr_max = ((Sh_rsvd - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).max().item()
-
-    hankel_cands = [
-        ("svd", t_hsvd, 0.0),
-        ("gram_eigh", t_hgram, err_hg_mean),
-        ("rsvd", t_hrsvd, err_hr_mean),
-    ]
-    hankel_valid = [c for c in hankel_cands if c[2] <= HANKEL_RSVD_RELERR_TOL]
-    hankel_method = min(hankel_valid, key=lambda c: c[1])[0]
-
     rows = [
         {
             "etapa": f"SVD Batimentos (6x233, {n_beat_b}x{k_sel})",
@@ -670,34 +669,77 @@ def executar_benchmarks_svd_cpu(
             "erro_v1_cos_max": f"{err_v_pow:.2e}",
             "nota": "Só 1º componente (insuficiente p/ h e l)",
         },
-        {
-            "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
-            "algoritmo": "torch.linalg.svdvals (completo)",
-            "tempo_ms": round(t_hsvd, 3),
-            "speedup_vs_svd": 1.00,
-            "erro_rel_sigma_medio": "0.00e+00",
-            "erro_v1_cos_max": "—",
-            "nota": "ESCOLHIDO" if hankel_method == "svd" else "Referência exata",
-        },
-        {
-            "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
-            "algoritmo": "eigvalsh(Gram H@H^T)",
-            "tempo_ms": round(t_hgram, 3),
-            "speedup_vs_svd": round(t_hsvd / max(t_hgram, 1e-6), 2),
-            "erro_rel_sigma_medio": f"{err_hg_mean:.2e} (max {err_hg_max:.2e})",
-            "erro_v1_cos_max": "—",
-            "nota": "ESCOLHIDO" if hankel_method == "gram_eigh" else "Alternativa",
-        },
-        {
-            "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
-            "algoritmo": f"SVD Randomizado (q={HANKEL_TOP_Q}, p={HANKEL_RSVD_OVERSAMPLE}, it={HANKEL_RSVD_POWER_ITERS})",
-            "tempo_ms": round(t_hrsvd, 3),
-            "speedup_vs_svd": round(t_hsvd / max(t_hrsvd, 1e-6), 2),
-            "erro_rel_sigma_medio": f"{err_hr_mean:.2e} (max {err_hr_max:.2e})",
-            "erro_v1_cos_max": "—",
-            "nota": "ESCOLHIDO" if hankel_method == "rsvd" else "Alternativa",
-        },
     ]
+
+    # --- 2) Benchmark SVD da matriz de Hankel (apenas se ENABLE_HANKEL_SVD=True) ---
+    if ENABLE_HANKEL_SVD:
+        n_hank_b = min(BENCH_HANKEL_N, n_avail)
+        sig_h = sig_k2[:n_hank_b]
+        rp_h = r_peaks_sample[:n_hank_b]
+        r0_h = rp_h[:, 0]
+        len_h = (rp_h[:, -1] - r0_h + 1).clamp(min=40)
+        order_h = torch.argsort(len_h)
+        n_sub = min(32, n_hank_b)
+        start_m = max(0, n_hank_b // 2 - n_sub // 2)
+        mid_slice = order_h[start_m : start_m + n_sub]
+        L_sub = len_h[mid_slice]
+        L_max = int(L_sub.max().item())
+        t_g = torch.arange(L_max, device=device)[None, :]
+        g_p = (r0_h[mid_slice, None] + t_g).clamp(0, sig_h.shape[1] - 1)
+        seg_sub = (
+            sig_h[mid_slice].gather(1, g_p.unsqueeze(2).expand(n_sub, L_max, k_sel))
+            * (t_g < L_sub[:, None]).unsqueeze(2)
+        ).permute(0, 2, 1).contiguous()
+        H_bench, _ = construir_hankel_lote(seg_sub, L_sub)
+
+        t_hsvd, Sh_svd = _cronometrar(lambda: hankel_svdvals_completo(H_bench, HANKEL_TOP_Q))
+        t_hgram, Sh_gram = _cronometrar(lambda: hankel_svdvals_gram_eigh(H_bench, HANKEL_TOP_Q))
+        t_hrsvd, Sh_rsvd = _cronometrar(lambda: hankel_svdvals_randomizado(H_bench, HANKEL_TOP_Q))
+
+        err_hg_mean = ((Sh_gram - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).mean().item()
+        err_hg_max = ((Sh_gram - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).max().item()
+        err_hr_mean = ((Sh_rsvd - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).mean().item()
+        err_hr_max = ((Sh_rsvd - Sh_svd).abs() / Sh_svd.clamp(min=1e-6)).max().item()
+
+        hankel_cands = [
+            ("svd", t_hsvd, 0.0),
+            ("gram_eigh", t_hgram, err_hg_mean),
+            ("rsvd", t_hrsvd, err_hr_mean),
+        ]
+        hankel_valid = [c for c in hankel_cands if c[2] <= HANKEL_RSVD_RELERR_TOL]
+        hankel_method = min(hankel_valid, key=lambda c: c[1])[0]
+
+        rows.extend([
+            {
+                "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
+                "algoritmo": "torch.linalg.svdvals (completo)",
+                "tempo_ms": round(t_hsvd, 3),
+                "speedup_vs_svd": 1.00,
+                "erro_rel_sigma_medio": "0.00e+00",
+                "erro_v1_cos_max": "—",
+                "nota": "ESCOLHIDO" if hankel_method == "svd" else "Referência exata",
+            },
+            {
+                "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
+                "algoritmo": "eigvalsh(Gram H@H^T)",
+                "tempo_ms": round(t_hgram, 3),
+                "speedup_vs_svd": round(t_hsvd / max(t_hgram, 1e-6), 2),
+                "erro_rel_sigma_medio": f"{err_hg_mean:.2e} (max {err_hg_max:.2e})",
+                "erro_v1_cos_max": "—",
+                "nota": "ESCOLHIDO" if hankel_method == "gram_eigh" else "Alternativa",
+            },
+            {
+                "etapa": f"SVD Hankel ({H_bench.shape[1]}x{H_bench.shape[2]}, {n_sub}x{k_sel})",
+                "algoritmo": f"SVD Randomizado (q={HANKEL_TOP_Q}, p={HANKEL_RSVD_OVERSAMPLE}, it={HANKEL_RSVD_POWER_ITERS})",
+                "tempo_ms": round(t_hrsvd, 3),
+                "speedup_vs_svd": round(t_hsvd / max(t_hrsvd, 1e-6), 2),
+                "erro_rel_sigma_medio": f"{err_hr_mean:.2e} (max {err_hr_max:.2e})",
+                "erro_v1_cos_max": "—",
+                "nota": "ESCOLHIDO" if hankel_method == "rsvd" else "Alternativa",
+            },
+        ])
+    else:
+        hankel_method = "desativado"
 
     df_bench = pd.DataFrame(rows)
     print(df_bench.to_string(index=False))
@@ -811,7 +853,7 @@ def executar_piloto_divergencias_fase3(
                 x_use[s0:s1], r_peaks_pilot[s0:s1], win_len_pilot[s0:s1], mode=win_mode
             )
             Pa, _ = alinhar_batimentos_correlacao_cruzada(P, w_ex)
-            S, v1_t, u1 = svd_fn(Pa)
+            S, v1_t, u1 = svd_fn(Pa, r_pos=r_pos)
             feats = extrair_atributos_h_i_l(Pa, S, v1_t, u1, w_ex, r_pos, FS_HZ)
             h_chunks.append(feats["h"])
             im_chunks.append(feats["i_morph"])
@@ -820,10 +862,12 @@ def executar_piloto_divergencias_fase3(
         feat_h = torch.cat(h_chunks, dim=0)
         feat_im = torch.cat(im_chunks, dim=0)
         feat_l = torch.cat(l_chunks, dim=0)
-        feat_j = extrair_atributos_j_lote(x_use, r_peaks_pilot, method=hankel_method)
+        if ENABLE_HANKEL_SVD:
+            feat_j = extrair_atributos_j_lote(x_use, r_peaks_pilot, method=hankel_method)
+            X_svd = torch.cat([feat_h, feat_im, feat_j, feat_l], dim=1)
+        else:
+            X_svd = torch.cat([feat_h, feat_im, feat_l], dim=1)
         tempo_ms = (time.perf_counter() - t0) * 1000.0
-
-        X_svd = torch.cat([feat_h, feat_im, feat_j, feat_l], dim=1)
         X_rri_svd = torch.cat([rri_pilot, X_svd], dim=1)
 
         f1_svd, auc_svd = _avaliar_logreg_cpu(X_svd[m_tr], y_pilot[m_tr], X_svd[m_va], y_pilot[m_va])
@@ -949,6 +993,12 @@ def main() -> None:
         patient_ids = f2["patient_id"][:]
         af_all = f2["AF"][:]
         is_test_all = f2["is_test"][:]
+        if "split_code" in f2:
+            split_code_all = f2["split_code"][:]
+            is_val_all = f2["is_val"][:] if "is_val" in f2 else (split_code_all == 1).astype(np.uint8)
+        else:
+            split_code_all = np.where(is_test_all == 1, 2, 0).astype(np.uint8)
+            is_val_all = np.zeros_like(is_test_all, dtype=np.uint8)
         is_pilot_all = f2["is_pilot"][:]
         pilot_code_all = f2["pilot_code"][:]
 
@@ -989,6 +1039,16 @@ def main() -> None:
     piloto_csv = OUTPUT_DIR / "fase3_piloto_divergencias_svd.csv"
     df_piloto.to_csv(piloto_csv, index=False)
 
+    if FORCAR_WIN_MODE is not None:
+        if FORCAR_WIN_MODE not in ("fixa", "adaptativa"):
+            raise ValueError(f"FORCAR_WIN_MODE='{FORCAR_WIN_MODE}' inválido (use 'fixa', 'adaptativa' ou None).")
+        if win_mode_final != FORCAR_WIN_MODE:
+            print(
+                f"[Ajuste Metodológico] Piloto sugeriu janela='{win_mode_final}', "
+                f"mas FORCAR_WIN_MODE='{FORCAR_WIN_MODE}' foi aplicado."
+            )
+        win_mode_final = FORCAR_WIN_MODE
+
     del sig_pilot, rp_pilot, wl_pilot, rri_pilot, y_pilot, pc_pilot
     gc.collect()
 
@@ -1008,72 +1068,85 @@ def main() -> None:
     with h5py.File(FASE2_H5_PATH, "r") as f_in, h5py.File(out_h5, "w") as f_out:
         ds_in = f_in["signals_filtered"]
 
-        ds_v1_all12 = f_out.create_dataset(
-            "v1_rep_all12",
-            shape=(n_total, v1_save_w, n_leads),
+        ds_v1_rep = f_out.create_dataset(
+            "v1_rep",
+            shape=(n_total, v1_save_w, k_svd_final),
             dtype=np.float32,
-            chunks=(min(BEAT_BATCH_SIZE, max(n_total, 1)), v1_save_w, n_leads),
+            chunks=(min(BEAT_BATCH_SIZE, max(n_total, 1)), v1_save_w, k_svd_final),
             compression=HDF5_COMPRESSION,
         )
         ds_v1_len = f_out.create_dataset("v1_rep_len", shape=(n_total,), dtype=np.int32)
 
+        # Batimento representativo padronizado X_r^(i) ∈ R^(K_svd × 233) para Geirnaert et al. (2018)
+        ds_x_rep = f_out.create_dataset(
+            "x_rep_233",
+            shape=(n_total, k_svd_final, W_FIXED),
+            dtype=np.float32,
+            chunks=(min(BEAT_BATCH_SIZE, max(n_total, 1)), k_svd_final, W_FIXED),
+            compression=HDF5_COMPRESSION,
+        )
+
         ds_h = f_out.create_dataset("feat_h", shape=(n_total, len(nomes_cols["h"])), dtype=np.float32)
         ds_iraw = f_out.create_dataset("feat_i_raw", shape=(n_total, len(nomes_cols["i_raw"])), dtype=np.float32)
         ds_imorph = f_out.create_dataset("feat_i_morph", shape=(n_total, len(nomes_cols["i_morph"])), dtype=np.float32)
-        ds_j = f_out.create_dataset("feat_j", shape=(n_total, len(nomes_cols["j"])), dtype=np.float32)
+        ds_j = (
+            f_out.create_dataset("feat_j", shape=(n_total, len(nomes_cols["j"])), dtype=np.float32)
+            if ENABLE_HANKEL_SVD
+            else None
+        )
         ds_l = f_out.create_dataset("feat_l", shape=(n_total, len(nomes_cols["l"])), dtype=np.float32)
 
         f_out.create_dataset("exam_id", data=exam_ids)
         f_out.create_dataset("patient_id", data=patient_ids)
         f_out.create_dataset("AF", data=af_all)
+        f_out.create_dataset("split_code", data=split_code_all)
+        f_out.create_dataset("is_val", data=is_val_all)
         f_out.create_dataset("is_test", data=is_test_all)
         f_out.create_dataset("is_pilot", data=is_pilot_all)
         f_out.create_dataset("pilot_code", data=pilot_code_all)
 
         f_out.attrs["fs_hz"] = FS_HZ
-        f_out.attrs["lead_names_all12"] = json.dumps(lead_names)
         f_out.attrs["lead_names_svd"] = json.dumps(lead_names_svd)
         f_out.attrs["win_mode_chosen"] = win_mode_final
         f_out.attrs["k_svd_chosen"] = k_svd_final
         f_out.attrs["beat_svd_algorithm"] = beat_method
         f_out.attrs["hankel_svd_algorithm"] = hankel_method
+        f_out.attrs["enable_hankel_svd"] = bool(ENABLE_HANKEL_SVD)
         f_out.attrs["feature_names_json"] = json.dumps(nomes_cols)
         f_out.attrs["compute_backend"] = "CPU_LINUX"
 
-        # --- Passagem 1: Batimentos + Alinhamento + SVD (h, i_raw, i_morph, l) + v1_all12 ---
+        # --- Passagem 1: Batimentos + Alinhamento + SVD (h, i_raw, i_morph, l) + x_r^(i) (apenas K=1: DII) ---
         t_p1_0 = time.perf_counter()
         bs_pass1 = 64 if win_mode_final == "adaptativa" else BEAT_BATCH_SIZE
 
-        for s0 in tqdm(range(0, n_total, bs_pass1), desc="Fase 3 (1/2): Beat SVD + v1 em CPU", unit="lote"):
+        for s0 in tqdm(range(0, n_total, bs_pass1), desc=f"Fase 3: Beat SVD + x_r ({lead_names_svd})", unit="lote"):
             s1 = min(s0 + bs_pass1, n_total)
-            x_np = np.ascontiguousarray(ds_in[s0:s1, :, :], dtype=np.float32)
+            x_raw_b = np.asarray(ds_in[s0:s1, :, :], dtype=np.float32)
+            if k_svd_final < n_leads:
+                x_np = np.ascontiguousarray(x_raw_b[:, :, lead_indices_svd])
+            else:
+                x_np = np.ascontiguousarray(x_raw_b)
             x_cpu = torch.from_numpy(x_np)
             rp_cpu = torch.from_numpy(r_peaks_all[s0:s1].astype(np.int64))
             wl_cpu = torch.from_numpy(win_len_all[s0:s1].astype(np.int64))
 
-            P_12, w_ex, r_pos = segmentar_batimentos(x_cpu, rp_cpu, wl_cpu, mode=win_mode_final)
-            Pa_12, _ = alinhar_batimentos_correlacao_cruzada(P_12, w_ex)
-            S_12, v1_12, u1_12 = svd_fn(Pa_12)
+            P_s, w_ex, r_pos = segmentar_batimentos(x_cpu, rp_cpu, wl_cpu, mode=win_mode_final)
+            Pa_s, _ = alinhar_batimentos_correlacao_cruzada(P_s, w_ex)
+            S_s, v1_s, u1_s = svd_fn(Pa_s, r_pos=r_pos)
 
-            v1_t_save = v1_12.permute(0, 2, 1).contiguous()
+            v1_t_save = v1_s.permute(0, 2, 1).contiguous()
             if v1_t_save.shape[1] < v1_save_w:
                 v1_t_save = F.pad(v1_t_save, (0, 0, 0, v1_save_w - v1_t_save.shape[1]))
 
-            if k_svd_final == n_leads:
-                Pa_s, S_s, v1_s, u1_s = Pa_12, S_12, v1_12, u1_12
-            else:
-                Pa_s = Pa_12.index_select(1, lead_svd_t)
-                S_s = S_12.index_select(1, lead_svd_t)
-                v1_s = v1_12.index_select(1, lead_svd_t)
-                u1_s = u1_12.index_select(1, lead_svd_t)
-
+            x_rep_b = reamostrar_v1_para_233(v1_s, w_ex)  # (B_sub, K_svd, 233)
             feats = extrair_atributos_h_i_l(Pa_s, S_s, v1_s, u1_s, w_ex, r_pos, FS_HZ)
 
-            for tensor_chk in (v1_t_save, feats["h"], feats["i_raw"], feats["i_morph"], feats["l"]):
+            for tensor_chk in (v1_t_save, x_rep_b, feats["h"], feats["i_raw"], feats["i_morph"], feats["l"]):
                 n_nan_inf += int((~torch.isfinite(tensor_chk)).sum().item())
 
-            ds_v1_all12[s0:s1] = v1_t_save.numpy()
+            ds_v1_rep[s0:s1] = v1_t_save.numpy()
             ds_v1_len[s0:s1] = w_ex.numpy().astype(np.int32)
+            ds_x_rep[s0:s1] = x_rep_b.numpy()
             ds_h[s0:s1] = feats["h"].numpy()
             ds_iraw[s0:s1] = feats["i_raw"].numpy()
             ds_imorph[s0:s1] = feats["i_morph"].numpy()
@@ -1081,23 +1154,25 @@ def main() -> None:
 
         tempo_p1 = time.perf_counter() - t_p1_0
 
-        # --- Passagem 2: Valores singulares da Matriz de Hankel (configuração j) ---
-        t_p2_0 = time.perf_counter()
-        for s0 in tqdm(range(0, n_total, HANKEL_IO_CHUNK), desc="Fase 3 (2/2): Hankel SVD (j) em CPU", unit="bloco"):
-            s1 = min(s0 + HANKEL_IO_CHUNK, n_total)
-            x_np = np.asarray(ds_in[s0:s1, :, :], dtype=np.float32)
-            if k_svd_final < n_leads:
-                x_np = np.ascontiguousarray(x_np[:, :, lead_indices_svd])
-            else:
-                x_np = np.ascontiguousarray(x_np)
-            x_cpu = torch.from_numpy(x_np)
-            rp_cpu = torch.from_numpy(r_peaks_all[s0:s1].astype(np.int64))
+        # --- Passagem 2 opcional: Valores singulares da Matriz de Hankel (configuração j) ---
+        if ENABLE_HANKEL_SVD and ds_j is not None:
+            t_p2_0 = time.perf_counter()
+            for s0 in tqdm(range(0, n_total, HANKEL_IO_CHUNK), desc="Fase 3 (2/2): Hankel SVD (j) em CPU", unit="bloco"):
+                s1 = min(s0 + HANKEL_IO_CHUNK, n_total)
+                x_np = np.asarray(ds_in[s0:s1, :, :], dtype=np.float32)
+                if k_svd_final < n_leads:
+                    x_np = np.ascontiguousarray(x_np[:, :, lead_indices_svd])
+                else:
+                    x_np = np.ascontiguousarray(x_np)
+                x_cpu = torch.from_numpy(x_np)
+                rp_cpu = torch.from_numpy(r_peaks_all[s0:s1].astype(np.int64))
 
-            feat_j = extrair_atributos_j_lote(x_cpu, rp_cpu, method=hankel_method)
-            n_nan_inf += int((~torch.isfinite(feat_j)).sum().item())
-            ds_j[s0:s1] = feat_j.numpy()
-
-        tempo_p2 = time.perf_counter() - t_p2_0
+                feat_j = extrair_atributos_j_lote(x_cpu, rp_cpu, method=hankel_method)
+                n_nan_inf += int((~torch.isfinite(feat_j)).sum().item())
+                ds_j[s0:s1] = feat_j.numpy()
+            tempo_p2 = time.perf_counter() - t_p2_0
+        else:
+            tempo_p2 = 0.0
 
     tempo_total = time.perf_counter() - t_total_0
     ram_pico_mb = medir_ram_pico_mb()
@@ -1114,24 +1189,27 @@ def main() -> None:
     print(f"Arquivo salvo              : {out_h5} ({tam_mb:.1f} MB)")
     print(f"Auditoria NaN/Inf (CPU)    : {n_nan_inf} valores inválidos")
     print("\nDimensões dos conjuntos de atributos do Método A:")
-    for cfg in ("h", "i_raw", "i_morph", "j", "l"):
+    cfgs_ativas = ("h", "i_raw", "i_morph", "j", "l") if ENABLE_HANKEL_SVD else ("h", "i_raw", "i_morph", "l")
+    for cfg in cfgs_ativas:
         print(f"  - Config ({cfg:7s}): {len(nomes_cols[cfg]):4d} atributos")
-    print(f"  - Batimentos representativos p/ Método C (v1_rep_all12): shape=({n_total}, {v1_save_w}, {n_leads})")
+    print(f"  - Batimentos representativos X_r^(i) p/ Geirnaert (x_rep_233): shape=({n_total}, {k_svd_final}, {W_FIXED})")
     print("=" * 90)
 
     resumo = {
         "win_mode_chosen": win_mode_final,
+        "win_mode_forcado": FORCAR_WIN_MODE,
         "k_svd_chosen": k_svd_final,
         "lead_names_svd": lead_names_svd,
         "beat_svd_algorithm": beat_method,
         "hankel_svd_algorithm": hankel_method,
+        "enable_hankel_svd": bool(ENABLE_HANKEL_SVD),
         "tempo_passagem1_beat_svd_s": round(tempo_p1, 3),
         "tempo_passagem2_hankel_svd_s": round(tempo_p2, 3),
         "tempo_total_s": round(tempo_total, 3),
         "ram_pico_mb": round(ram_pico_mb, 2),
         "tamanho_h5_mb": round(tam_mb, 2),
         "n_nan_inf": n_nan_inf,
-        "dimensoes_atributos": {k: len(v) for k, v in nomes_cols.items()},
+        "dimensoes_atributos": {k: len(nomes_cols[k]) for k in cfgs_ativas},
         "backend": "CPU_LINUX",
     }
     resumo_path = OUTPUT_DIR / "fase3_resumo.json"

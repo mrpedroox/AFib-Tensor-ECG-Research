@@ -83,8 +83,9 @@ INDEPENDENT_8_LEADS = ("DI", "DII", "V1", "V2", "V3", "V4", "V5", "V6")
 # Altere para True somente se quiser salvar todas as 12 derivações no HDF5 da Fase 1.
 SAVE_ALL_12_LEADS = False
 
-# Divisão treino/teste 80/20: padrão metodologicamente mais seguro (por paciente + estratificada)
-TEST_SIZE = 0.20
+# Divisão treino/validação/teste 70/15/15: por paciente + estratificada (0 vazamento)
+VAL_SIZE = 0.15
+TEST_SIZE = 0.15
 
 # Subconjunto piloto para a Regra de Divergências (extraído APENAS do conjunto de treino,
 # preservando a prevalência de FA e sem vazamento de patient_id)
@@ -355,18 +356,34 @@ def selecionar_exames(
 def _melhor_split_group_stratified(
     y: np.ndarray, groups: np.ndarray, test_size: float, seed: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Escolhe a dobra do StratifiedGroupKFold mais próxima de test_size e da taxa global."""
+    """Escolhe a partição do StratifiedGroupKFold mais próxima de test_size e da taxa global."""
     n = len(y)
-    n_splits = int(round(1.0 / test_size))
-    if not np.isclose(1.0 / n_splits, test_size, atol=1e-6):
-        raise ValueError(f"1/test_size deve ser inteiro (recebido test_size={test_size}).")
+    n_p_pos = int(np.unique(groups[y == 1]).size)
+    n_p_neg = int(np.unique(groups[y == 0]).size)
+    max_splits = max(2, min(20, n_p_pos, n_p_neg))
+
+    inv = 1.0 / test_size
+    if np.isclose(inv, round(inv), atol=1e-6) and int(round(inv)) <= max_splits:
+        n_splits = int(round(inv))
+        k_folds = 1
+    else:
+        n_splits = max_splits
+        k_folds = max(1, min(n_splits - 1, int(round(test_size * n_splits))))
 
     taxa_global = y.mean()
     sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = [te_idx for _, te_idx in sgkf.split(np.zeros(n), y, groups)]
+    all_idx = np.arange(n, dtype=np.int64)
+
     melhor_score = float("inf")
     melhor_par = None
 
-    for tr_idx, te_idx in sgkf.split(np.zeros(n), y, groups):
+    for start in range(n_splits):
+        sel = [folds[(start + j) % n_splits] for j in range(k_folds)]
+        te_idx = np.sort(np.concatenate(sel))
+        mask_te = np.zeros(n, dtype=bool)
+        mask_te[te_idx] = True
+        tr_idx = all_idx[~mask_te]
         score = abs(len(te_idx) / n - test_size) + 2.0 * abs(y[te_idx].mean() - taxa_global)
         if score < melhor_score:
             melhor_score = score
@@ -376,15 +393,80 @@ def _melhor_split_group_stratified(
     return melhor_par
 
 
+def _melhor_split_3vias_group_stratified(
+    y: np.ndarray, groups: np.ndarray, val_size: float, test_size: float, seed: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Divide o dataset em 3 conjuntos disjuntos (train / val / test) agrupados por patient_id
+    e estratificados por AF, minimizando o desvio das proporções e da prevalência global.
+    """
+    if not (0.0 < val_size < 1.0 and 0.0 < test_size < 1.0 and (val_size + test_size) < 1.0):
+        raise ValueError(f"Proporções inválidas: val_size={val_size}, test_size={test_size}.")
+
+    n = len(y)
+    n_p_pos = int(np.unique(groups[y == 1]).size)
+    n_p_neg = int(np.unique(groups[y == 0]).size)
+    n_splits = min(20, n_p_pos, n_p_neg)
+    if n_splits < 3:
+        raise ValueError(
+            f"Pacientes insuficientes por classe para split 3 vias (pos={n_p_pos}, neg={n_p_neg})."
+        )
+
+    k_test = max(1, int(round(test_size * n_splits)))
+    k_val = max(1, int(round(val_size * n_splits)))
+    while k_test + k_val >= n_splits:
+        if k_val >= k_test and k_val > 1:
+            k_val -= 1
+        elif k_test > 1:
+            k_test -= 1
+        else:
+            break
+
+    taxa_global = y.mean()
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = [te_idx for _, te_idx in sgkf.split(np.zeros(n), y, groups)]
+    all_idx = np.arange(n, dtype=np.int64)
+
+    melhor_score = float("inf")
+    melhor_tripla = None
+
+    for start in range(n_splits):
+        val_blocks = [folds[(start + j) % n_splits] for j in range(k_val)]
+        test_blocks = [folds[(start + k_val + j) % n_splits] for j in range(k_test)]
+
+        val_idx = np.sort(np.concatenate(val_blocks))
+        test_idx = np.sort(np.concatenate(test_blocks))
+
+        mask_used = np.zeros(n, dtype=bool)
+        mask_used[val_idx] = True
+        mask_used[test_idx] = True
+        train_idx = all_idx[~mask_used]
+
+        score = (
+            abs(len(val_idx) / n - val_size)
+            + abs(len(test_idx) / n - test_size)
+            + 2.0 * abs(y[val_idx].mean() - taxa_global)
+            + 2.0 * abs(y[test_idx].mean() - taxa_global)
+        )
+        if score < melhor_score:
+            melhor_score = score
+            melhor_tripla = (train_idx, val_idx, test_idx)
+
+    assert melhor_tripla is not None
+    return melhor_tripla
+
+
 def atribuir_divisoes_e_piloto(
     df_sel: pd.DataFrame,
+    val_size: float,
     test_size: float,
     pilot_target: int,
     pilot_val_size: float,
     seed: int,
 ) -> pd.DataFrame:
     """
-    1) Cria divisão treino/teste 80/20 por patient_id e estratificada (imutável para todos os métodos).
+    1) Cria divisão treino/validação/teste (padrão 70/15/15) por patient_id e estratificada
+       (imutável para todos os métodos, com zero sobreposição de pacientes).
     2) Cria subconjunto piloto (~pilot_target exames) ESTRITAMENTE dentro do treino,
        por paciente e estratificado, com divisão interna 80/20 (pilot_train / pilot_val)
        para o ensaio piloto da Regra de Divergências nas Fases 2 a 4.
@@ -392,19 +474,25 @@ def atribuir_divisoes_e_piloto(
     y = df_sel["AF"].astype(int).to_numpy()
     groups = df_sel["patient_id"].to_numpy()
 
-    train_idx, test_idx = _melhor_split_group_stratified(y, groups, test_size, seed)
+    train_idx, val_idx, test_idx = _melhor_split_3vias_group_stratified(
+        y, groups, val_size=val_size, test_size=test_size, seed=seed
+    )
 
     split_col = np.empty(len(df_sel), dtype=object)
     split_col[train_idx] = "train"
+    split_col[val_idx] = "val"
     split_col[test_idx] = "test"
     df_sel["split"] = split_col
 
-    # Garantia rígida de zero vazamento de paciente entre treino e teste
+    # Garantia rígida de zero vazamento de paciente entre treino, validação e teste
     pac_tr = set(df_sel.loc[df_sel["split"] == "train", "patient_id"])
+    pac_va = set(df_sel.loc[df_sel["split"] == "val", "patient_id"])
     pac_te = set(df_sel.loc[df_sel["split"] == "test", "patient_id"])
+    assert len(pac_tr & pac_va) == 0, "Vazamento de patient_id entre treino e validação!"
     assert len(pac_tr & pac_te) == 0, "Vazamento de patient_id entre treino e teste!"
+    assert len(pac_va & pac_te) == 0, "Vazamento de patient_id entre validação e teste!"
 
-    # --- Construção do subconjunto piloto dentro do treino ---
+    # --- Construção do subconjunto piloto estritamente dentro do treino ---
     df_train = df_sel[df_sel["split"] == "train"].copy()
     pilot_eff = min(pilot_target, len(df_train))
     rng = np.random.default_rng(seed + 101)
@@ -451,10 +539,11 @@ def atribuir_divisoes_e_piloto(
     pac_ptr = set(df_sel.loc[df_sel["pilot_split"] == "pilot_train", "patient_id"])
     pac_pva = set(df_sel.loc[df_sel["pilot_split"] == "pilot_val", "patient_id"])
     assert len(pac_ptr & pac_pva) == 0, "Vazamento de patient_id dentro do piloto!"
+    assert len((pac_ptr | pac_pva) & pac_va) == 0, "Vazamento entre piloto e validação!"
     assert len((pac_ptr | pac_pva) & pac_te) == 0, "Vazamento entre piloto e teste!"
 
-    print("Divisão treino/teste (group_stratified — por patient_id e estratificada):")
-    for tag in ("train", "test"):
+    print("Divisão treino/validação/teste (group_stratified — por patient_id e estratificada):")
+    for tag in ("train", "val", "test"):
         m = df_sel["split"] == tag
         print(
             f"  - {tag:5s}: {m.sum():,} exames ({100*m.mean():.2f}%) | "
@@ -467,7 +556,10 @@ def atribuir_divisoes_e_piloto(
             f"  - {tag:11s}: {m.sum():,} exames | "
             f"FA={df_sel.loc[m, 'AF'].sum():,} ({100*df_sel.loc[m, 'AF'].mean():.2f}%)"
         )
-    print("  - Pacientes compartilhados treino∩teste: 0 | piloto∩teste: 0 | pilot_train∩pilot_val: 0")
+    print(
+        "  - Pacientes compartilhados treino∩val: 0 | treino∩teste: 0 | val∩teste: 0 | "
+        "piloto∩val: 0 | piloto∩teste: 0"
+    )
 
     return df_sel
 
@@ -565,6 +657,12 @@ def extrair_sinais_com_prefetch_e_validacao_cpu(
         f_out.create_dataset("exam_id", data=df_sel["exam_id"].to_numpy(dtype=np.int64))
         f_out.create_dataset("patient_id", data=df_sel["patient_id"].to_numpy(dtype=np.int64))
         f_out.create_dataset("AF", data=df_sel["AF"].to_numpy(dtype=np.uint8))
+        # Código da divisão principal: 0=train, 1=val, 2=test
+        split_code = np.zeros(n_total, dtype=np.uint8)
+        split_code[df_sel["split"] == "val"] = 1
+        split_code[df_sel["split"] == "test"] = 2
+        f_out.create_dataset("split_code", data=split_code)
+        f_out.create_dataset("is_val", data=(df_sel["split"] == "val").to_numpy(dtype=np.uint8))
         f_out.create_dataset("is_test", data=(df_sel["split"] == "test").to_numpy(dtype=np.uint8))
         f_out.create_dataset("is_pilot", data=df_sel["is_pilot"].to_numpy(dtype=np.uint8))
         # Código do piloto: 0=fora, 1=pilot_train, 2=pilot_val
@@ -580,7 +678,12 @@ def extrair_sinais_com_prefetch_e_validacao_cpu(
         f_out.attrs["selected_leads"] = json.dumps(list(SELECTED_LEADS))
         f_out.attrs["default_2_leads"] = json.dumps(list(DEFAULT_2_LEADS))
         f_out.attrs["independent_8_leads"] = json.dumps(list(INDEPENDENT_8_LEADS))
-        f_out.attrs["split_mode"] = "group_stratified"
+        f_out.attrs["split_mode"] = "group_stratified_train_val_test"
+        f_out.attrs["split_ratios"] = json.dumps({
+            "train": round(1.0 - VAL_SIZE - TEST_SIZE, 4),
+            "val": VAL_SIZE,
+            "test": TEST_SIZE,
+        })
         f_out.attrs["negative_pool_mode"] = NEGATIVE_POOL_MODE
         f_out.attrs["seed"] = SEED
         f_out.attrs["compute_backend"] = "CPU_LINUX"
@@ -705,6 +808,7 @@ def main() -> None:
 
     df_sel = atribuir_divisoes_e_piloto(
         df_sel=df_sel,
+        val_size=VAL_SIZE,
         test_size=TEST_SIZE,
         pilot_target=PILOT_TARGET_EXAMS,
         pilot_val_size=PILOT_VAL_SIZE,
@@ -735,9 +839,14 @@ def main() -> None:
                 "auditoria": stats_auditoria,
                 "extracao": stats_extracao,
                 "lead_names_salvas": lead_names,
-                "split_mode": "group_stratified",
+                "split_mode": "group_stratified_train_val_test",
+                "val_size": VAL_SIZE,
+                "test_size": TEST_SIZE,
                 "negative_pool_mode": NEGATIVE_POOL_MODE,
                 "n_exames_selecionados": int(len(df_sel)),
+                "n_train": int((df_sel["split"] == "train").sum()),
+                "n_val": int((df_sel["split"] == "val").sum()),
+                "n_test": int((df_sel["split"] == "test").sum()),
                 "n_pos_selecionados": int(df_sel["AF"].sum()),
                 "n_neg_selecionados": int((~df_sel["AF"]).sum()),
                 "n_pilot_total": int(df_sel["is_pilot"].sum()),

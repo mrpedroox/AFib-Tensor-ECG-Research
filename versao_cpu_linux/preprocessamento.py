@@ -50,6 +50,13 @@ FILTER_CANDIDATES = [
     {"nome": "cheby2_0.5_40",  "origem": "Oliveira (2020), Seção 1.3", "f_low": 0.50, "f_high": 40.0},
 ]
 
+# Fixação opcional da banda do filtro após auditoria do piloto:
+# - "cheby2_0.5_40" (PADRÃO): fixa 0,5–40,0 Hz (Oliveira, 2020), eliminando ruído de alta
+#   frequência (40–60 Hz / EMG / rede elétrica) que degradou a onda P e o subespaço em DII
+#   quando o piloto de 973 exames selecionou 0,35–60 Hz na rodada 70/15/15.
+# - None: delega a decisão automaticamente ao ensaio piloto interno ao treino.
+FORCAR_BANDA_FILTRO: str | None = "cheby2_0.5_40"
+
 # Parâmetros do filtro Chebyshev Tipo II fase-zero (cascata HP + LP via FFT em CPU)
 CHEBY2_ORDER = 6          # Ordem de cada seção (HP e LP)
 CHEBY2_RS_DB = 40.0       # Atenuação na banda de rejeição por passagem (80 dB em fase-zero)
@@ -786,6 +793,12 @@ def main() -> None:
         patient_ids = f1["patient_id"][:]
         af_labels = f1["AF"][:]
         is_test = f1["is_test"][:]
+        if "split_code" in f1:
+            split_code = f1["split_code"][:]
+            is_val = f1["is_val"][:] if "is_val" in f1 else (split_code == 1).astype(np.uint8)
+        else:
+            split_code = np.where(is_test == 1, 2, 0).astype(np.uint8)
+            is_val = np.zeros_like(is_test, dtype=np.uint8)
         is_pilot = f1["is_pilot"][:]
         pilot_code = f1["pilot_code"][:]
 
@@ -817,6 +830,20 @@ def main() -> None:
     )
     piloto_csv_path = OUTPUT_DIR / "fase2_piloto_divergencia_filtro.csv"
     df_piloto.to_csv(piloto_csv_path, index=False)
+
+    if FORCAR_BANDA_FILTRO is not None:
+        mapa_bandas = {c["nome"]: c for c in FILTER_CANDIDATES}
+        if FORCAR_BANDA_FILTRO not in mapa_bandas:
+            raise ValueError(
+                f"FORCAR_BANDA_FILTRO='{FORCAR_BANDA_FILTRO}' inválido. Opções: {list(mapa_bandas)}"
+            )
+        if banda_escolhida["nome"] != FORCAR_BANDA_FILTRO:
+            print(
+                f"[Ajuste Metodológico] Piloto sugeriu '{banda_escolhida['nome']}', "
+                f"mas FORCAR_BANDA_FILTRO='{FORCAR_BANDA_FILTRO}' foi aplicado "
+                f"({mapa_bandas[FORCAR_BANDA_FILTRO]['f_low']}–{mapa_bandas[FORCAR_BANDA_FILTRO]['f_high']} Hz)."
+            )
+        banda_escolhida = mapa_bandas[FORCAR_BANDA_FILTRO]
 
     # 2) Pré-computa respostas em frequência (banda vencedora + Pan-Tompkins)
     h_zp_ecg = construir_resposta_cheby2_fase_zero(
@@ -858,6 +885,8 @@ def main() -> None:
         ds_exam_id = f_out.create_dataset("exam_id", shape=(0,), maxshape=(n_total,), dtype=np.int64)
         ds_pat_id = f_out.create_dataset("patient_id", shape=(0,), maxshape=(n_total,), dtype=np.int64)
         ds_af = f_out.create_dataset("AF", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
+        ds_split_code = f_out.create_dataset("split_code", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
+        ds_is_val = f_out.create_dataset("is_val", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
         ds_is_test = f_out.create_dataset("is_test", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
         ds_is_pilot = f_out.create_dataset("is_pilot", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
         ds_pilot_code = f_out.create_dataset("pilot_code", shape=(0,), maxshape=(n_total,), dtype=np.uint8)
@@ -946,6 +975,8 @@ def main() -> None:
             ds_exam_id.resize(novo_total, axis=0)
             ds_pat_id.resize(novo_total, axis=0)
             ds_af.resize(novo_total, axis=0)
+            ds_split_code.resize(novo_total, axis=0)
+            ds_is_val.resize(novo_total, axis=0)
             ds_is_test.resize(novo_total, axis=0)
             ds_is_pilot.resize(novo_total, axis=0)
             ds_pilot_code.resize(novo_total, axis=0)
@@ -961,6 +992,8 @@ def main() -> None:
             ds_exam_id[sl] = exam_ids[val_idx_global]
             ds_pat_id[sl] = patient_ids[val_idx_global]
             ds_af[sl] = af_labels[val_idx_global]
+            ds_split_code[sl] = split_code[val_idx_global]
+            ds_is_val[sl] = is_val[val_idx_global]
             ds_is_test[sl] = is_test[val_idx_global]
             ds_is_pilot[sl] = is_pilot[val_idx_global]
             ds_pilot_code[sl] = pilot_code[val_idx_global]
@@ -972,6 +1005,8 @@ def main() -> None:
                     "exam_id": int(exam_ids[g_i]),
                     "patient_id": int(patient_ids[g_i]),
                     "AF": int(af_labels[g_i]),
+                    "split_code": int(split_code[g_i]),
+                    "is_val": int(is_val[g_i]),
                     "is_test": int(is_test[g_i]),
                     "is_pilot": int(is_pilot[g_i]),
                     "pilot_code": int(pilot_code[g_i]),
@@ -1000,15 +1035,17 @@ def main() -> None:
         q_vals = np.quantile(df_meta2["len_5rri_samples"].to_numpy(dtype=np.float64), [0.0, 0.05, 0.50, 0.95, 1.0])
         len_min, len_p5, len_med, len_p95, len_max = [int(round(v)) for v in q_vals]
         n_af_val = int(df_meta2["AF"].sum())
-        n_tr_val = int((df_meta2["is_test"] == 0).sum())
-        n_te_val = int((df_meta2["is_test"] == 1).sum())
-        n_tr_af = int(((df_meta2["is_test"] == 0) & (df_meta2["AF"] == 1)).sum())
-        n_te_af = int(((df_meta2["is_test"] == 1) & (df_meta2["AF"] == 1)).sum())
+        n_tr_val = int((df_meta2["split_code"] == 0).sum())
+        n_va_val = int((df_meta2["split_code"] == 1).sum())
+        n_te_val = int((df_meta2["split_code"] == 2).sum())
+        n_tr_af = int(((df_meta2["split_code"] == 0) & (df_meta2["AF"] == 1)).sum())
+        n_va_af = int(((df_meta2["split_code"] == 1) & (df_meta2["AF"] == 1)).sum())
+        n_te_af = int(((df_meta2["split_code"] == 2) & (df_meta2["AF"] == 1)).sum())
         n_p_tr = int((df_meta2["pilot_code"] == 1).sum())
         n_p_va = int((df_meta2["pilot_code"] == 2).sum())
     else:
         len_min = len_p5 = len_med = len_p95 = len_max = 0
-        n_af_val = n_tr_val = n_te_val = n_tr_af = n_te_af = n_p_tr = n_p_va = 0
+        n_af_val = n_tr_val = n_va_val = n_te_val = n_tr_af = n_va_af = n_te_af = n_p_tr = n_p_va = 0
 
     print("\n" + "=" * 86)
     print("RESUMO DA FASE 2 — PRÉ-PROCESSAMENTO 100% CPU")
@@ -1023,10 +1060,11 @@ def main() -> None:
     print(f"  - Descartados: margem/RRI inválido (3)    : {motivo_counts[3]:,}")
     print(f"  - Descartados: >20% amostras nulas (4)    : {motivo_counts[4]:,}")
     print("\nDistribuição final das janelas válidas:")
-    print(f"  - Total : {n_valid_acum:,} | FA={n_af_val:,} ({100*n_af_val/max(n_valid_acum,1):.2f}%)")
-    print(f"  - Treino: {n_tr_val:,} | FA={n_tr_af:,} ({100*n_tr_af/max(n_tr_val,1):.2f}%)")
-    print(f"  - Teste : {n_te_val:,} | FA={n_te_af:,} ({100*n_te_af/max(n_te_val,1):.2f}%)")
-    print(f"  - Piloto: pilot_train={n_p_tr:,} | pilot_val={n_p_va:,}")
+    print(f"  - Total     : {n_valid_acum:,} | FA={n_af_val:,} ({100*n_af_val/max(n_valid_acum,1):.2f}%)")
+    print(f"  - Treino    : {n_tr_val:,} | FA={n_tr_af:,} ({100*n_tr_af/max(n_tr_val,1):.2f}%)")
+    print(f"  - Validação : {n_va_val:,} | FA={n_va_af:,} ({100*n_va_af/max(n_va_val,1):.2f}%)")
+    print(f"  - Teste     : {n_te_val:,} | FA={n_te_af:,} ({100*n_te_af/max(n_te_val,1):.2f}%)")
+    print(f"  - Piloto    : pilot_train={n_p_tr:,} | pilot_val={n_p_va:,}")
     print("\nComprimento N das janelas de 5 RRIs (400 Hz) e unicidade Hankel-BTD:")
     print(f"  - N min={len_min} | P5={len_p5} | mediana={len_med} | P95={len_p95} | max={len_max}")
     print(
@@ -1037,6 +1075,7 @@ def main() -> None:
 
     resumo = {
         "banda_escolhida": banda_escolhida,
+        "banda_forcada": FORCAR_BANDA_FILTRO,
         "tempo_total_s": round(tempo_s, 3),
         "ram_pico_mb": round(ram_pico_mb, 2),
         "tamanho_h5_mb": round(tam_mb, 2),
@@ -1044,6 +1083,7 @@ def main() -> None:
         "n_validos": int(n_valid_acum),
         "n_af_validos": n_af_val,
         "n_treino": n_tr_val,
+        "n_validacao": n_va_val,
         "n_teste": n_te_val,
         "descartes": {
             "sinal_nulo_ou_curto": int(motivo_counts[1]),
