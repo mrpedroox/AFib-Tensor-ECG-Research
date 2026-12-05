@@ -60,3 +60,38 @@ Thumbs.db
 *.log
 tmp/
 temp/
+# ======================================================
+# Backups de rodadas do pipeline (evita subir pastas copiadas)
+# ======================================================
+versao_cpu_linux/pipeline_resultados*/
+pipeline_resultados*/
+versao_cpu_linux/backup_*/
+backup_*/
+
+# ======================================================
+# Artefatos auxiliares de compilação LaTeX (.tex)
+# ======================================================
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.toc
+
+# ======================================================
+# Checkpoints PyTorch / variáveis locais
+# ======================================================
+*.pt
+*.pth
+.env
+.env.*
+
+# ======================================================
+# Temporários do Windows e arquivos de trava do PowerPoint (.pptx)
+# ======================================================
+~$*
+desktop.ini

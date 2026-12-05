@@ -84,13 +84,13 @@ flowchart TD
 - **Zero vazamento de dados:** nenhum `patient_id` cruza treino, validação, piloto e teste (`treino∩val = 0`, `treino∩teste = 0`, `val∩teste = 0`); normalização, pesos de classe, subespaço $\mathbf{D}_{\text{model}}$ (`GeirnaertFoldFeatureExtractor`) e similaridade ($W=15$, mascarando o mesmo paciente) são ajustados estritamente dentro de cada dobra de treino.
 - **Protocolo 3 vias + CV robusta:** `70%` treino / `15%` validação / `15%` teste agrupados por paciente, com `StratifiedGroupKFold` (5 dobras) interno ao treino e seleção de modelos/limiar $\tau^{\ast}$ feita exclusivamente na validação.
 - **Regime 1 e Regime 2:** Regime 1 avalia todos os 9 classificadores × 19 configurações (`171` modelos); Regime 2 aplica `GridSearchCV` completo nas melhores configurações selecionadas sem tocar no teste.
-- **Versão 100% CPU:** execução multi-core em Linux, sem GPU NVIDIA ou CUDA, com monitoramento de RAM.
+- **Versão 100% CPU:** execução multi-core em Linux/Windows CPU, sem GPU NVIDIA ou CUDA, com monitoramento de RAM.
  
 ---
  
 ## Resultados experimentais e como foram implementados
  
-Até o momento foram realizadas **três baterias experimentais completas** sobre `10.000` exames da base CODE-15% (100% CPU Linux, AMD Ryzen 7 7730U, 16 threads), documentadas nos relatórios em [`logs_e_relatorios/`](logs_e_relatorios/).
+Até o momento foram realizadas **cinco baterias experimentais completas** sobre `10.000` exames da base CODE-15% (100% CPU), documentadas nos relatórios em [`logs_e_relatorios/`](logs_e_relatorios/).
  
 ### 1. Evolução das implementações
  
@@ -105,31 +105,42 @@ Até o momento foram realizadas **três baterias experimentais completas** sobre
 3. **Rodada 3 — Protocolo 3 Vias `70/15/15` + `GridSearchCV` nos 9 Classificadores (`DII`, `K=1`) e Ajustes Pós-Análise:**
    - **Split 3 vias por `patient_id`:** implementado `_melhor_split_3vias_group_stratified` em [`leitura_dados.py`](versao_cpu_linux/leitura_dados.py) (`6.826` treino / `1.455` validação / `1.456` teste válidos pós-Fase 2, `0` sobreposição de pacientes), com seleção de modelos estritamente pela validação (`auto_top`) e `GridSearchCV` em todos os 9 classificadores (`225` modelos: `171` R1 + `54` R2).
    - **Ajustes implementados após o diagnóstico da rodada `70/15/15`:**
-     - `FORCAR_BANDA_FILTRO = "cheby2_0.5_40"` em [`preprocessamento.py`](versao_cpu_linux/preprocessamento.py) (evita ruído `40–60 Hz` selecionado por variação amostral do piloto);
-     - `FORCAR_WIN_MODE = "fixa"` (`233` amostras) em [`_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py) (evita distorção temporal da onda P causada pela janela adaptativa, que inflou o posto de $r^{\ast}=12$ para $r^{\ast}=18$);
-     - `ENABLE_THRESHOLD_CALIBRATION_VAL = True` em [`fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py) (calibra $\tau^{\ast} \in [0{,}05;\ 0{,}95]$ estritamente na validação, corrigindo subcalibração sob `class_weight='balanced'` sem vazamento no teste).
+     - `FORCAR_BANDA_FILTRO = "cheby2_0.5_40"` em [`preprocessamento.py`](versao_cpu_linux/preprocessamento.py);
+     - `FORCAR_WIN_MODE = "fixa"` (`233` amostras) em [`_svd_metodo_a.py`](versao_cpu_linux/_svd_metodo_a.py);
+     - `ENABLE_THRESHOLD_CALIBRATION_VAL = True` em [`fase6_classificacao.py`](versao_cpu_linux/fase6_classificacao.py).
    - *Relatório completo:* [`logs_e_relatorios/RELATORIO_EXECUCAO_70_15_15.md`](logs_e_relatorios/RELATORIO_EXECUCAO_70_15_15.md).
+4. **Rodada 4 — Reexecução `70/15/15` Ajustada em `DII (K=1)` (`6.825` treino / `1.455` val / `1.456` teste, `0` vazamento):**
+   - Com os 3 ajustes ativos, o F1 de teste saltou **`+5,08` a `+5,28 p.p.`** sobre a Rodada 3: `k_rri_svd_all_compact` (`42` atr.) atingiu **`F1 = 0,8266`** (`XGBoost R2`, eleito pela Validação, $\tau^{\ast}=0{,}510$: `0,8253`, `MCC = 0,8093`) e **`F1 = 0,8286` / `AUC-PR = 0,8849`** (`LightGBM R2`) em apenas **`10,88 s`** de extração.
+5. **Rodada 5 — Avaliação MLSVD Multi-Derivação `DII + V1 (K=2)` sob `70/15/15` Ajustado (`6.830` treino / `1.458` val / `1.456` teste, `0` vazamento):**
+   - Acionou automaticamente a formulação tensorial **MLSVD (Eq. 2)** em `geirnaert_svd_mlsvd.py` (`rank = (2, 16, 16)`, $r^{\ast}=16$).
+   - **Novo recorde absoluto do projeto:** `k_rri_svd_all_compact` (`79` atr., Método A) alcançou **`F1 = 0,8459` / `MCC = 0,8296`** (`LightGBM R1`, `Sens = 84,29%`, `Espec = 98,40%`, `19,35 s`) e **`AUC-PR = 0,8906` / `AUC-ROC = 0,9822` / `F1 cal. = 0,8440`** (`XGBoost R2`, eleito pela Validação, $\tau^{\ast}=0{,}390$). A morfologia pura sem RRIs (`svd_all_compact`, `74` atr.) saltou para **`F1 = 0,8413`** (`+4,55 p.p.` vs. `DII`). Já a MLSVD de Geirnaert ficou em `F1 = 0,7732` (`g6`, `ExtraTrees R1`) e `0,7551` (`g4`, `LightGBM R2`).
  
-### 2. Comparativo consolidado das três rodadas (Conjunto de Teste isolado)
+### 2. Comparativo consolidado das cinco rodadas (Conjunto de Teste isolado)
  
 | Rodada / Protocolo | Derivações | Melhor Config (`Nº Atrib.`) | Melhor Modelo | F1 Teste | AUC-PR | AUC-ROC | Sensib. | Especif. | FPs em ECG Normal | Tempo Fases 2+3 |
 | :--- | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
-| **1. `80/20`** *(c/ Hankel)* | `DII + V1` (`K=2`) | `k_rri_svd_all_compact` (135) | XGBoost (R1) | **0,8148** | 0,8583 | 0,9763 | 76,88% | **98,75%** | 1 / 698 (`0,14%`) | 281,04 s |
-| **2. `80/20`** *(s/ Hankel)* | **`DII` (`K=1`)** | **`g4_hrv_c_rec`** (24, Geirnaert) | **XGBoost (R2)** | **0,7989** | 0,8668 *(**0,8819** LGBM)* | 0,9797 *(**0,9807** LGBM)* | **81,62%** | 97,61% | 2 / 698 (`0,29%`) | **15,14 s** |
-| **2. `80/20`** *(s/ Hankel)* | **`DII` (`K=1`)** | **`k_rri_svd_all_compact`** (42, Mét. A) | **LightGBM (R2)** | **0,7966** | 0,8568 | 0,9794 | 76,22% | 98,41% | **0 / 698 (`0,00%`)** | **15,14 s** |
-| **3. `70/15/15`** *(corte `0,50`)* | **`DII` (`K=1`)** | `svd_all_compact` (37, Mét. A) | XGBoost (R2) | **0,7758** | 0,8182 | 0,9672 | 77,86% | 97,57% | 4 / 524 (`0,76%`) | **17,54 s** |
-| **3. `70/15/15`** *(eleito Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | LightGBM (R2) | 0,7643 *(Val 0,7845)* | **0,8222** | **0,9699** | 76,43% | 97,49% | 3 / 524 (`0,57%`) | **17,54 s** |
-| **3. `70/15/15`** *(corte `0,50`)* | **`DII` (`K=1`)** | `g4_hrv_c_rec` (30, Geirnaert) | SVM RBF (R2) | 0,7714 | 0,7739 | 0,9522 | 77,14% | 97,57% | **2 / 524 (`0,38%`)** | **17,54 s** |
-| **3. `70/15/15`** *(c/ $\tau^{\ast}$ Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | **SVM (R1, $\tau^{\ast}=0{,}560$)** | **0,7785** *(+4,01 p.p.)* | — | — | **82,86%** | 96,81% | — | **17,54 s** |
+| **1. `80/20`** *(c/ Hankel)* | `DII + V1` (`K=2`) | `k_rri_svd_all_compact` (135) | XGBoost (R1) | 0,8148 | 0,8583 | 0,9763 | 76,88% | **98,75%** | 1 / 698 (`0,14%`) | 281,04 s |
+| **2. `80/20`** *(s/ Hankel)* | `DII` (`K=1`) | `g4_hrv_c_rec` (24, Geirnaert) | XGBoost (R2) | 0,7989 | 0,8668 *(0,8819 LGBM)* | 0,9797 *(0,9807 LGBM)* | 81,62% | 97,61% | 2 / 698 (`0,29%`) | 15,14 s |
+| **2. `80/20`** *(s/ Hankel)* | `DII` (`K=1`) | `k_rri_svd_all_compact` (42, Mét. A) | LightGBM (R2) | 0,7966 | 0,8568 | 0,9794 | 76,22% | 98,41% | **0 / 698 (`0,00%`)** | 15,14 s |
+| **3. `70/15/15`** *(corte `0,50`)* | `DII` (`K=1`) | `svd_all_compact` (37, Mét. A) | XGBoost (R2) | 0,7758 | 0,8182 | 0,9672 | 77,86% | 97,57% | 4 / 524 (`0,76%`) | 17,54 s |
+| **3. `70/15/15`** *(eleito Val)* | `DII` (`K=1`) | `k_rri_svd_all_compact` (42, Mét. A) | LightGBM (R2) | 0,7643 *(Val 0,7845)* | 0,8222 | 0,9699 | 76,43% | 97,49% | 3 / 524 (`0,57%`) | 17,54 s |
+| **3. `70/15/15`** *(corte `0,50`)* | `DII` (`K=1`) | `g4_hrv_c_rec` (30, Geirnaert) | SVM RBF (R2) | 0,7714 | 0,7739 | 0,9522 | 77,14% | 97,57% | 2 / 524 (`0,38%`) | 17,54 s |
+| **3. `70/15/15`** *(c/ $\tau^{\ast}$ Val)* | `DII` (`K=1`) | `k_rri_svd_all_compact` (42, Mét. A) | SVM (R1, $\tau^{\ast}=0{,}560$) | 0,7785 *(+4,01 p.p.)* | — | — | 82,86% | 96,81% | — | 17,54 s |
+| **4. `70/15/15`** *(ajustada, Val)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | **XGBoost (R2)** | **0,8266** *($\tau^{\ast}$: 0,8253)* | 0,8661 | 0,9760 | — | — | — | **10,88 s** |
+| **4. `70/15/15`** *(ajustada, pico)* | **`DII` (`K=1`)** | `k_rri_svd_all_compact` (42, Mét. A) | **LightGBM (R2)** | **0,8286** | 0,8849 | — | — | — | — | **10,88 s** |
+| **5. `70/15/15`** *(MLSVD, pico)* | **`DII + V1` (`K=2`)** | **`k_rri_svd_all_compact`** (79, Mét. A) | **LightGBM (R1)** | **0,8459** *(MCC 0,8296)* | 0,8772 | 0,9810 | **84,29%** | 98,40% | — | **19,17 s** |
+| **5. `70/15/15`** *(MLSVD, Val)* | **`DII + V1` (`K=2`)** | **`k_rri_svd_all_compact`** (79, Mét. A) | **XGBoost (R2)** | **0,8417** *($\tau^{\ast}$: **0,8440**)* | **0,8906** | **0,9822** | — | — | — | **19,17 s** |
+| **5. `70/15/15`** *(MLSVD, Geirn.)* | `DII + V1` (`K=2`) | `g6_hrv_sim_scores` (15, $r^{\ast}=16$) | ExtraTrees (R1) | 0,7732 | 0,8126 | 0,9579 | 74,29% | 98,10% | — | 19,17 s *(+290,6 s F5)* |
  
 ### 3. Principais achados clínicos, estatísticos e de ablação
  
-- **Canal único (`DII`) competitivo com 2 derivações (`DII + V1`):** na rodada `80/20`, operar apenas em `DII` com Geirnaert (`g4_hrv_c_rec`, `24` atributos, $r^{\ast}=12$) **superou `DII + V1` em AUC-PR (`0,8819` vs. `0,8583`), AUC-ROC (`0,9807` vs. `0,9763`) e Sensibilidade (`81,62%` vs. `76,88%`)**, ficando a apenas `-1,59 p.p.` no F1 máximo com **`18,6×` menos tempo de extração** e **`3,2×` a `5,6×` menos atributos**.
+- **Canal único (`DII`) competitivo com 2 derivações (`DII + V1`):** sob o mesmo protocolo `70/15/15` ajustado, operar apenas em `DII` (`k_rri_svd_all_compact`, `42` atr.) atingiu **`F1 = 0,8286`** e **`AUC-PR = 0,8849`** em **`10,88 s`**, ficando a apenas **`-1,73 p.p.`** do recorde absoluto em `DII + V1` (`F1 = 0,8459`, `AUC-PR = 0,8906`, `19,17 s`).
+- **Vitória do SVD Local (Método A) sobre a MLSVD (Geirnaert 2018) em `K=2`:** em `DII + V1`, o cancelamento ventricular local (ASVC) por derivação fez `V1_asvc_res_aa_band_ratio` concentrar **`24,33%` do *Gain*** no XGBoost (`|r_rb| = 0,8134`), elevando a morfologia pura sem RRIs (`svd_all_compact`) para **`F1 = 0,8413`** (`+4,55 p.p.` vs. `DII`). Já a MLSVD global (`rank=(2,16,16)`) ficou em `F1 = 0,7551–0,7732`.
 - **Eliminação drástica de falsos positivos (Ritmo + Morfologia vs. Só Ritmo):**
   - Na rodada `80/20` (`DII`), `a_rri5` isolado gerou `78` FPs em `1.758` negativos (`F1 = 0,6717`). Adicionar morfologia SVD (`k_rri_svd_all_compact`, LightGBM R2) derrubou os FPs para **`28` (`-64,1%`)**, com **`0/698` FPs em ECGs normais (`100%` de especificidade)** e redução de **`80%`** na confusão com outras 5 arritmias/bloqueios (`15 → 3`).
   - Na rodada `70/15/15`, `g4_hrv_c_rec` + `SVM RBF` e `svd_all_compact` + `XGBoost` reduziram os FPs totais de `68–80` (só ritmo/HRV) para **`32`** (`-53%` a `-60%`), com apenas `2/524` FPs em ECGs normais (`99,62%`) no SVM.
-- **Validação fisiológica (Mann-Whitney no treino):** os atributos de maior tamanho de efeito *rank-biserial* ($\lvert r_{\text{rb}} \rvert$) confirmam os dois mecanismos da FA — irregularidade de ritmo (`hrv_Cov_dRR` $+0{,}830$, `hrv_RMSSD_s` $+0{,}801$, `hrv_toeplitz_dist_s` $+0{,}780$) e atividade atrial/supressão da onda P (`geirnaert_sim_diff_FA_NaoFA` $+0{,}855$ a $+0{,}887$, `DII_asvc_res_aa_band_ratio` $+0{,}775$, queda de `52%–57%` na energia pré-QRS da onda P em `DII` e deslocamento da frequência dominante atrial para `≈ 5,1–5,5 Hz`).
-- **Impacto da calibração de limiar $\tau^{\ast}$ na Validação (`70/15/15`, sem vazamento):** apenas ajustando $\tau^{\ast}$ sobre `fase6_predicoes_validacao.npz`, modelos R1 (sem `GridSearchCV`) ganharam **`+10,71 p.p.`** (`ExtraTrees`: `0,6667 → 0,7737`), **`+6,87 p.p.`** (`GradientBoosting`: `0,7055 → 0,7742`) e **`+4,01 p.p.`** (`SVM`: `0,7385 → 0,7785`), empatando ou superando o melhor `GridSearchCV` com corte fixo em `0,50`.
+- **Validação fisiológica (Mann-Whitney no treino):** os atributos de maior tamanho de efeito *rank-biserial* ($\lvert r_{\text{rb}} \rvert$) confirmam os dois mecanismos da FA — irregularidade de ritmo (`hrv_Cov_dRR` $+0{,}834$, `hrv_RMSSD_s` $+0{,}804$, `hrv_toeplitz_dist_s` $+0{,}782$) e atividade atrial/supressão da onda P (`V1_asvc_res_aa_band_ratio` $+0{,}813$, `geirnaert_sim_diff_FA_NaoFA` $+0{,}804$ a $+0{,}887$, `DII_asvc_res_aa_band_ratio` $+0{,}778$, queda de `52%–57%` na energia pré-QRS da onda P em `DII`).
+- **Impacto da calibração de limiar $\tau^{\ast}$ na Validação (`70/15/15`, sem vazamento):** apenas ajustando $\tau^{\ast}$ sobre `fase6_predicoes_validacao.npz`, modelos R1 ganharam até **`+10,71 p.p.`** na Rodada 3 (`ExtraTrees`: `0,6667 → 0,7737`), e na Rodada 5 (`DII + V1`) elevou o `XGBoost R2` eleito pela Validação de `0,8417` para **`0,8440`** ($\tau^{\ast}=0{,}390$).
  
 ---
  
@@ -223,8 +234,8 @@ Utiliza o **CODE-15%** (345.779 exames de 233.770 pacientes, ECGs de 12 derivaç
 - [x] Migração para canal único (`DII`), desativação de Hankel SVD e módulo fiel de Geirnaert et al. (2018) (`geirnaert_svd_mlsvd.py`)
 - [x] `StratifiedGroupKFold` + `GridSearchCV` nos 9 classificadores (com `SVM`) + split 3 vias `70/15/15` por paciente
 - [x] Fixação padrão de filtro (`0,5–40 Hz`), janela (`233` am.) e calibração de limiar $\tau^{\ast}$ na Validação
-- [ ] Reexecutar o pipeline `70/15/15` completo em `DII` com os 3 ajustes pós-análise ativos
-- [ ] Avaliar MLSVD multi-derivação (`K=2`: `DII + V1`) via `geirnaert_svd_mlsvd.py`
+- [x] Reexecutar o pipeline `70/15/15` completo em `DII` com os 3 ajustes pós-análise ativos (`F1 = 0,8266` XGBoost Val / `0,8286` LightGBM Teste)
+- [x] Avaliar MLSVD multi-derivação (`K=2`: `DII + V1`) via `geirnaert_svd_mlsvd.py` (`F1 = 0,8459` LightGBM R1 / `AUC-PR = 0,8906` XGBoost R2)
 - [ ] **Fase 4:** implementar/importar Hankel-BTD (Métodos B e C) e comparar com SVD local e Geirnaert (2018)
  
 ## Referências principais
@@ -234,4 +245,3 @@ Utiliza o **CODE-15%** (345.779 exames de 233.770 pacientes, ECGs de 12 derivaç
 - Cardoso (2024). Dissertação, UFC.
 - Braz (2025). TCC, UFC.
 - Silvan (2026). TCC, UFC.
- 
