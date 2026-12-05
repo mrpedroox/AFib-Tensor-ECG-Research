@@ -34,7 +34,7 @@ Projeto de pesquisa científica (linhagem do grupo da **UFC — Campus Sobral**:
   - **Método A (SVD local):** Extração por exame dos 6 batimentos alinhados (`[-250 ms, +330 ms]`, 233 amostras), batimento representativo $\mathbf{x}_r$ via SVD (`eigh` na matriz de Gram 6×6), espectro singular (`h`), morfologia de $\mathbf{x}_r$ (`i_morph`/`i_raw`) e cancelamento ventricular ASVC + índices atriais (`l`). O bloco `j_hankel_svd` foi desativado por padrão (`ENABLE_HANKEL_SVD = False`) pelo alto custo e baixo poder isolado.
   - **Geirnaert et al. (2018) (`geirnaert_svd_mlsvd.py`):** Subespaço populacional no treino via SVD truncado ($\mathbf{D}_{\text{model}}$, Eq. 1 para 1 derivação) ou MLSVD ($\mathcal{D}_{\text{model}}$, Eq. 2 para múltiplas derivações), projeção $\mathbf{c}_{\text{rec}}$, versão normalizada $\tilde{\mathbf{c}}_{\text{rec}}$, scores de similaridade ponderada nos $W=15$ vizinhos por classe $\mathbf{f}^{(\text{new})}$, seleção automática do posto $r^* \in [2, 30]$ por CV no treino e atributos de HRV + Distância de Toeplitz.
   - **Fase 4 (Hankel-BTD — Métodos B e C):** Mapeada nas Fases 5 e 6 (`ENABLE_BTD = False` por padrão), mas os scripts geradores da Fase 4 ainda não estão neste repositório.
-- **Configuração ativa atual:** **1 única derivação (`DII`, `K=1`)**, **Linux 100% CPU**, 9 classificadores (`SVM`, `RandomForest`, `ExtraTrees`, `GradientBoosting`, `XGBoost`, `LightGBM`, `KNN`, `LogisticRegression`, `NaiveBayes`) avaliados em `StratifiedGroupKFold` (5 dobras) + `GridSearchCV`.
+- **Configuração ativa atual:** **1 única derivação (`DII`, `K=1`)**, **100% CPU**, split 3 vias **`70/15/15`** por `patient_id`, filtro fixo `FORCAR_BANDA_FILTRO = "cheby2_0.5_40"`, janela fixa `FORCAR_WIN_MODE = "fixa"` (`233` amostras), calibração de limiar na Validação (`ENABLE_THRESHOLD_CALIBRATION_VAL = True`) e 9 classificadores (`SVM`, `RandomForest`, `ExtraTrees`, `GradientBoosting`, `XGBoost`, `LightGBM`, `KNN`, `LogisticRegression`, `NaiveBayes`) avaliados em `StratifiedGroupKFold` (5 dobras) + `GridSearchCV`.
 
 ---
 
@@ -42,14 +42,14 @@ Projeto de pesquisa científica (linhagem do grupo da **UFC — Campus Sobral**:
 
 ```text
 pesquisa/
-├── versao_cpu_linux/          # [CÓDIGO ATIVO] Pipeline principal (Linux 100% CPU)
+├── versao_cpu_linux/          # [CÓDIGO ATIVO] Pipeline principal (100% CPU)
 │   ├── config_cpu.py          # Caminhos, threads CPU, RAM e DEFAULT_LEADS=('DII',)
-│   ├── leitura_dados.py       # Fase 1: auditoria, 10k exames, split 80/20 por paciente + piloto
-│   ├── preprocessamento.py    # Fase 2: filtro Chebyshev II (piloto), Pan-Tompkins, janela 5 RRIs
-│   ├── _svd_metodo_a.py       # Fase 3: batimento representativo x_r + atributos Método A
+│   ├── leitura_dados.py       # Fase 1: auditoria, 10k exames, split 70/15/15 por paciente + piloto
+│   ├── preprocessamento.py    # Fase 2: filtro Chebyshev II (0,5–40 Hz fixo), Pan-Tompkins, 5 RRIs
+│   ├── _svd_metodo_a.py       # Fase 3: janela fixa 233 am., batimento representativo x_r + Método A
 │   ├── geirnaert_svd_mlsvd.py # Módulo algébrico fiel a Geirnaert et al. (2018) (SVD/MLSVD/HRV)
-│   ├── fase5_atributos_analise.py # Fase 5: CV do posto r*, montagem das configs, estatística
-│   ├── fase6_classificacao.py # Fase 6: 9 classificadores, K-Fold (R1), GridSearchCV (R2), teste
+│   ├── fase5_atributos_analise.py # Fase 5: CV do posto r*, montagem das 19 configs, estatística
+│   ├── fase6_classificacao.py # Fase 6: 9 classificadores, K-Fold (R1), GridSearchCV (R2), τ* Val/Teste
 │   ├── executar_pipeline.sh   # Orquestrador sequencial das fases
 │   ├── requirements.txt       # Dependências da versão CPU Linux
 │   ├── README.md              # Guia rápido da versão CPU
@@ -81,16 +81,16 @@ pesquisa/
 Qualquer alteração deve preservar estritamente estas garantias científicas:
 
 1. **Zero Vazamento de Dados (*Data Leakage*):**
-   - A separação treino (80%) / teste (20%) e o subconjunto piloto interno ao treino devem ser **sempre agrupados por `patient_id`** (`StratifiedGroupKFold`). Zero pacientes podem cruzar treino e teste.
-   - O conjunto de **teste (20%) nunca pode ser usado** para escolher banda de filtro, janela, posto $r^*$, hiperparâmetros, seleção de atributos ou limiar de decisão ($\tau^*$).
-   - Transformações com estado (Z-score, pesos de classe, projeção $\mathbf{D}_{\text{model}}$ via `GeirnaertFoldFeatureExtractor` e calibração de limiar) devem ser ajustadas **exclusivamente dentro de cada dobra de treino**.
+   - A separação **treino (70%) / validação (15%) / teste (15%)** e o subconjunto piloto interno ao treino devem ser **sempre agrupados por `patient_id`** (`StratifiedGroupKFold`). Zero pacientes podem cruzar treino, validação ou teste.
+   - O conjunto de **validação (15%)** orienta exclusivamente a seleção de configurações/modelos e a calibração do limiar de decisão ($\tau^*$ via `ENABLE_THRESHOLD_CALIBRATION_VAL = True`).
+   - O conjunto de **teste (15%) nunca pode ser usado** para escolher banda de filtro, janela, posto $r^*$, hiperparâmetros, seleção de atributos ou limiar de decisão ($\tau^*$).
+   - Transformações com estado (Z-score, pesos de classe, projeção $\mathbf{D}_{\text{model}}$ via `GeirnaertFoldFeatureExtractor` e calibração de limiar) devem ser ajustadas **exclusivamente dentro de cada dobra de treino** (ou na validação, no caso de $\tau^*$).
    - Na similaridade de Geirnaert ($W=15$ vizinhos no treino), manter o mascaramento de exames do mesmo `patient_id`.
-2. **Compatibilidade 100% CPU em Linux:**
-   - A máquina atual não possui GPU NVIDIA (AMD Ryzen 7 7730U, 8 núcleos / 16 threads, ~15 GB RAM).
+2. **Compatibilidade 100% CPU:**
    - Nunca introduza chamadas dependentes de CUDA (`torch.cuda.*`, `.cuda()`, `.pin_memory()`, `device="cuda"`) em `versao_cpu_linux/`.
    - Centralize caminhos, seleção de derivações (`PESQUISA_LEADS`), threads (`PESQUISA_CPU_THREADS`) e monitoramento de RAM em `versao_cpu_linux/config_cpu.py`.
 3. **Preservação de Resultados e Custo de Execução:**
-   - A Fase 6 com `GridSearchCV` completo pode levar ~40+ minutos em CPU. Antes de sobrescrever `versao_cpu_linux/pipeline_resultados/` ou disparar reexecuções longas, verifique se o usuário solicitou a execução e considere testar primeiro com subconjuntos/flags ou validar sintaxe e testes rápidos.
+   - A Fase 6 com `GridSearchCV` completo leva ~40+ minutos em CPU. Antes de sobrescrever `versao_cpu_linux/pipeline_resultados/` ou disparar reexecuções longas, verifique se o usuário solicitou a execução e considere testar primeiro com subconjuntos/flags ou validar sintaxe e testes rápidos.
 
 ---
 
