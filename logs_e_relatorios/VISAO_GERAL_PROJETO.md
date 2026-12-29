@@ -2,7 +2,7 @@
 
 > **Tema da Pesquisa:** Detecção de Fibrilação Atrial a Partir de ECG Usando a Decomposição Tensorial BTD com Batimentos Representativos  
 > **Base de Dados:** CODE-15% (10.000 exames selecionados, 12 derivações, 400 Hz)  
-> **Execução Computacional:** Pipeline 100% acelerado em GPU (PyTorch CUDA + XGBoost CUDA)
+> O [pipeline Windows](../scripts-windows-vic/README.md) contém as seis fases em CPU e CUDA, incluindo a Hankel-BTD. A [versão Linux](../versao_cpu_linux/README.md) executa as Fases 1–3 e 5–6 em CPU com BTD desativada por padrão. Os dois ambientes seguem o protocolo 70/15/15.
 
 ---
 
@@ -22,7 +22,7 @@ A pesquisa dá continuidade direta aos trabalhos desenvolvidos no grupo de pesqu
 - **Cardoso (Dissertação, 2024)** ([2024_dis_rhcardoso.pdf](referencias/2024_dis_rhcardoso.pdf)): Propôs usar a trajetória e os indicadores de convergência da decomposição **Hankel-BTD** como atributos discriminativos para detectar FA.
 - **Lucas Braz (TCC, 2025)** ([TCC___Lucas_Braz.pdf](referencias/TCC___Lucas_Braz.pdf)): Expandiu a Hankel-BTD aplicada diretamente a janelas de 5 intervalos RR (**Método B**), introduzindo vetores de histórico das primeiras 150 iterações e avaliando 8 classificadores tradicionais e RNNs.
 - **Francisco Silvan (TCC, 2026)** ([TCC_Silvan_Felipe.pdf](referencias/TCC_Silvan_Felipe.pdf)): Propôs comprimir os batimentos da janela em um único **batimento representativo via SVD** antes da Hankel-BTD (**Método C: SVD-Hankel-BTD**), reduzindo drasticamente o tamanho do tensor.
-- **Este Projeto:** Unifica e compara de forma justa os três paradigmas (**SVD Puro vs. Hankel-BTD vs. SVD-Hankel-BTD**), resolve divergências metodológicas entre os trabalhos anteriores sem vazamento de dados, migra toda a matemática (antes restrita ao MATLAB/Tensorlab em CPU) para **100% GPU (CUDA)** e valida tudo em larga escala na base clínica brasileira **CODE-15%**.
+- O projeto compara SVD local, SVD/MLSVD populacional, Hankel-BTD e SVD-Hankel-BTD. A avaliação experimental dos novos bancos BTD permanece pendente.
 
 ---
 
@@ -46,8 +46,8 @@ A abordagem Hankel-BTD adotada aqui muda completamente o foco:
 1. **Hankelização (Série Temporal → Tensor 3D):** Para cada derivação do ECG (ex.: `DII` e `V1`), mapeia-se o sinal em uma **Matriz de Hankel** (onde as anti-diagonais contêm as amostras temporais atrasadas). Empilhando as matrizes das $K$ derivações, obtém-se um **Tensor de 3ª ordem** $\mathcal{T} \in \mathbb{R}^{I \times J \times K}$.
 2. **Decomposição BTD (*Block-Term Decomposition*):** Aplica-se um algoritmo de otimização não-linear iterativo (*Nonlinear Least Squares* — NLS com região de confiança) para aproximar o tensor por uma soma de $R$ blocos de posto-$(L_r, L_r, 1)$.
 3. **Por que a dinâmica do otimizador separa FA de não-FA?**
-   - **Nos exames com FA:** As ondas fibrilatórias atriais contínuas comportam-se bem como uma soma de exponenciais complexas amortecidas (modelo só-polos). Quando mapeadas em matrizes de Hankel, admitem fatoração de Vandermonde com posto completo nas colunas, garantindo **unicidade matemática** da BTD. Isso configura um **problema bem-posto**: o otimizador converge **rápido (menos iterações)** e de forma limpa.
-   - **Nos exames sem FA:** O sinal não se conforma consistentemente a esse modelo de polos contínuos, tornando a decomposição um **problema mal-posto** (sem garantia de unicidade). O otimizador encontra dificuldade em estabilizar os fatores, gastando **muito mais iterações** e apresentando trajetória de passos e resíduos distinta.
+   - No modelo só-polos, fontes com polos distintos podem originar fatores de Vandermonde com posto completo. A unicidade depende também das dimensões e da não colinearidade entre pares de colunas de mistura. Para isso, o protocolo usa pelo menos duas derivações.
+   - A hipótese experimental é que os grupos exibam trajetórias diferentes. A presença de FA por si só não garante unicidade nem convergência mais rápida.
 
 Portanto, **os atributos entregues aos modelos de ML são as próprias métricas do algoritmo de otimização**:
 
@@ -69,7 +69,7 @@ Portanto, **os atributos entregues aos modelos de ML são as próprias métricas
 | :--- | :--- | :--- | :--- |
 | **Método A** | **SVD Puro** *(Baseline Matricial)* | **Não usa BTD.** Extrai atributos diretamente via SVD dos 6 batimentos alinhados, do batimento representativo $\tilde{v}_1$, do SVD da matriz de Hankel e do resíduo atrial (ASVC). | **Proposta própria deste projeto** (estudo de ablação: testa se o SVD isolado já entrega performance equivalente à BTD). |
 | **Método B** | **Hankel-BTD Direto** | Constrói o tensor de Hankel diretamente sobre o trecho contínuo de **5 RRIs** (~1.600 amostras) e extrai os indicadores de convergência da BTD. | **Cardoso (2024) / Braz (2025)** (tensores grandes ~800×800; maior custo computacional, captura ritmo e morfologia acoplados). |
-| **Método C** | **SVD + Hankel-BTD** *(Batimento Representativo)* | Recorta os 6 batimentos da janela, alinha-os, **comprime em 1 batimento representativo de 233 amostras via SVD** e aplica a Hankel-BTD nesse sinal compacto (tensor ~116×118). Avaliado nos modos **Fiel** e **Rápido**. | **Silvan (2026)** (reduz drasticamente a dimensão do tensor antes da BTD; combinado aos RRIs preserva ritmo + morfologia). |
+| **Método C** | **SVD + Hankel-BTD** | Comprime seis batimentos alinhados em `x_rep_233` e aplica BTD ao tensor 117 × 117 × K, nos modos fiel e rápido. | Silvan (2026) |
 
 ---
 
@@ -165,12 +165,12 @@ flowchart TD
    - Nenhum `patient_id` cruza a fronteira entre treino e teste, nem entre `pilot_train` e `pilot_val`.
    - Toda escolha estrutural (banda do filtro, janela fixa vs. adaptativa, `K=2` vs. `K=12`) ocorre exclusivamente no subconjunto piloto dentro do treino.
    - Padronização Z-score ($\mu$, $\sigma$) e pesos de classe são estimados estritamente no treino antes de transformar o teste.
-2. **Arquitetura 100% GPU (Zero Gargalo de CPU):**
-   - Filtros digitais fase-zero, Pan-Tompkins, alinhamento por correlação cruzada, SVDs batelados, testes não-paramétricos, classificadores lineares/baseados em distância e integrais exatas das curvas ROC e Precision-Recall rodam inteiramente em tensores PyTorch/CUDA, respeitando um orçamento enxuto de VRAM (~8 GB).
+2. **Aceleração no Windows**
+   - CUDA acelera auditoria de sinais, FFT, Pan-Tompkins, alinhamento, SVD local, BTD, Mann-Whitney, Pearson, XGBoost das Fases 5 e 6 e distâncias do KNN. O subespaço de Geirnaert usa NumPy em CPU. Os demais classificadores usam as implementações de referência da versão Linux.
 
 ---
 
 ## 5. Observações Práticas sobre o Repositório Atual
 
-- **Configuração de Caminhos (`BASE_DIR`):** O script [leitura_dados.py](leitura_dados.py) já possui detecção automática para Linux/WSL (`/mnt/d/Faculdade/bolsa/base de dados`), enquanto [preprocessamento.py](preprocessamento.py), [_svd_metodo_a.py](_svd_metodo_a.py), [fase5_atributos_analise.py](fase5_atributos_analise.py) e [fase6_classificacao.py](fase6_classificacao.py) apontam para `Path(r"D:\Faculdade\bolsa\base de dados")`. Para executá-los nativamente no Linux, basta ajustar a constante `BASE_DIR` no topo de cada arquivo para o diretório onde estão os arquivos `.hdf5` e `exams.csv`.
-- **Scripts da Fase 4:** Estão presentes nesta pasta os códigos das **Fases 1, 2, 3, 5 e 6**, além de [requirements.txt](requirements.txt) e das referências bibliográficas em `referencias/`. Os scripts geradores da **Fase 4** (`fase4b_btd_fiel` e `fase4c_btd_rapido`) não estão incluídos nesta pasta no momento, embora suas saídas HDF5 e JSON já estejam mapeadas e integradas nas Fases 5 e 6.
+- `scripts-windows-vic/config_gpu.py` e `versao_cpu_linux/config_cpu.py` definem as configurações de cada ambiente. Cada pasta tem seu próprio `pipeline_resultados/` por padrão. `PESQUISA_OUTPUT_DIR` permite selecionar outro destino.
+- `scripts-windows-vic/fase4_hankel_btd.py` usa o motor local `hankel_btd_torch.py` para gerar os bancos B e C. A Fase 5 adiciona sete configurações por banco compatível, totalizando 40 com os três bancos e os padrões atuais.

@@ -1,6 +1,6 @@
 # Log do Projeto — Detecção de FA em ECG (SVD & Hankel-BTD)
 
-**Última atualização:** 04/12/2026  
+**Última atualização:** 29/12/2026
 **Diretório raiz:** `/home/pedro/Área de trabalho/pesquisa` *(também executado em Windows CPU: `D:\Faculdade\AFib-Tensor-ECG-Research`)*
 
 ---
@@ -12,7 +12,7 @@
 | **Sistema Operacional** | Linux (ambiente principal) / Windows CPU (Rodadas 4 e 5) |
 | **Processador (CPU)** | AMD Ryzen 7 7730U (8 núcleos / 16 threads) / AMD64 Family 25 Model 33 (12 threads) |
 | **Memória RAM** | ~15,0–15,9 GB total |
-| **Placa de Vídeo NVIDIA** | Ausente no pipeline ativo (execução 100% CPU multi-core) |
+| **Placa de Vídeo NVIDIA** | Rodadas 1–5 em CPU. CUDA opcional para a nova Fase 4, pendente de medição. |
 | **Ambiente Python** | Python `3.12.3` em `.venv/` |
 | **Bibliotecas Principais** | `torch 2.15.0+cpu`, `numpy 2.5.5`, `scipy 1.18.1`, `scikit-learn 1.9.1`, `xgboost 3.4.1`, `lightgbm 4.7.0`, `h5py 3.16.0`, `pandas 3.1.2`, `pyarrow 26.0.1` |
 
@@ -163,23 +163,64 @@
 
 ---
 
+### [2026-12-29 — 13:24] Implementação da Fase 4 e integração da Hankel-BTD
+
+- Criados `versao_cpu_linux/hankel_btd_torch.py` e `fase4_hankel_btd.py`. O ajuste NLS Dogleg com PCG usa Hankel implícita via FFT para B e Hankel densa sobre `x_rep_233` para C. Inicialização por exame, 12 passos internos, compactação a cada 8 iterações e histórico de 150 posições com zeros após a parada.
+- O piloto de B compara (5, 17) e (2, 70) em até 150 iterações dentro do treino. C usa (2, 20) nos modos fiel (1000, double) e rápido (150). O benchmark CPU/CUDA é separado dos tempos de extração.
+- `fase5_atributos_analise.py` valida os bancos antes da CV. Adicionadas estatísticas de iterações, Mann-Whitney, Pearson e importância XGBoost no treino. Os testes de Mann-Whitney e correlações de ritmo/SVD que usavam a amostra completa também passaram a usar apenas o treino. Com os defaults, são 19 configurações sem bancos e 40 com os três.
+- `fase6_classificacao.py` inclui tempos e seis âncoras BTD, calcula o peso do XGBoost em cada ajuste de CV e remove o uso de resultados de teste na ordenação e no desempate. A seleção usa F1 de validação e F1 médio da CV.
+- `executar_pipeline.sh` habilita a geração com `PESQUISA_FASE4=1`. Atualizados os dois READMEs e `VISAO_GERAL_PROJETO.md`. As rodadas históricas permanecem inalteradas.
+- **Validação** limitada a `py_compile` da `.venv` nos quatro módulos novos ou modificados, concluída sem erros. Sem execução de fases, consulta às saídas existentes ou novas métricas. Faltam a validação numérica e a medição de memória, tempo e desempenho preditivo.
+
+---
+
+### [2026-12-29 — 13:43] Separação do código da Fase 4 e do pipeline em CPU
+
+- Movidos `fase4_hankel_btd.py` e `hankel_btd_torch.py` para `scripts-windows-vic/`. A Fase 4 mantém o diretório de resultados definido em `versao_cpu_linux/config_cpu.py`, inclusive quando executada a partir da raiz. Os demais scripts Windows permanecem históricos (80/20). As entradas de 70/15/15 vêm das Fases 2 e 3 da versão CPU.
+- A verificação da assinatura do protocolo foi centralizada em `config_cpu.py`. A Fase 5 lê os HDF5 sem importar o motor da Fase 4. As Fases 5 e 6 preservam a análise e os tempos dos bancos disponíveis.
+- Atualizados os guias da raiz, da versão CPU, de Windows e `VISAO_GERAL_PROJETO.md`. Os comandos usam Python diretamente, preservando a remoção prévia de `executar_pipeline.sh`.
+- `py_compile` da `.venv` passou nos dois módulos movidos, em `config_cpu.py` e nas Fases 5 e 6. Nenhuma fase executada, nenhum resultado acessado e nenhuma métrica nova.
+
+---
+
+### [2026-12-29 — 13:53] Pipeline Windows independente com base na versão Linux
+
+- Criados `scripts-windows-vic/config_gpu.py` e a cópia local de `geirnaert_svd_mlsvd.py`. O padrão Windows usa DII e V1, `PESQUISA_DEVICE=auto`, entradas em `exames/` e saídas em `scripts-windows-vic/pipeline_resultados/`. O diretório de saída pode ser substituído explicitamente por `PESQUISA_OUTPUT_DIR`.
+- Adaptados `leitura_dados.py`, `preprocessamento.py` e `_svd_metodo_a.py` para protocolo 70/15/15 por paciente, piloto interno ao treino, Chebyshev II de 0,5–40 Hz e geração de `x_rep_233`. Mantidos prefetch, stream de auditoria CUDA, memória fixada e operações em lote. Os tempos de FFT e SVD incluem sincronização do dispositivo.
+- `fase4_hankel_btd.py` passou a usar a configuração local, sem importações da pasta Linux. Os HDF5 antigos 80/20 não servem de entrada para o novo protocolo.
+- `fase5_atributos_analise.py` incorpora MLSVD, estatísticas no treino, importância e bancos BTD opcionais. `fase6_classificacao.py` incorpora os nove classificadores da versão Linux, CV agrupada, GridSearchCV e calibração na validação. CUDA acelera XGBoost e KNN. As antigas aproximações de outros classificadores via XGBoost foram substituídas pelas implementações usadas em Linux.
+- Atualizados os READMEs da raiz e dos dois ambientes e `VISAO_GERAL_PROJETO.md`. A versão Linux mantém o padrão DII em CPU. Para usar nela a Fase 4 externa, definir `PESQUISA_OUTPUT_DIR` comum às seis fases.
+- Validação limitada ao `py_compile` da `.venv` nos nove módulos Windows, sem erros. Nenhuma fase executada, nenhuma saída experimental acessada. Permanecem pendentes os testes de integração, a comparação numérica entre ambientes e as medições da GPU.
+
+---
+
 ## 3. Estrutura Atual do Projeto
 
 ```text
 pesquisa/
 ├── exames/                             # Base de entrada (somente leitura, ~8,5 GB)
 ├── referencias/                        # TCCs, dissertação e artigos base em PDF
-├── scripts-windows-vic/                # Scripts legados (Windows + GPU CUDA)
-├── versao_cpu_linux/                   # [CÓDIGO ATIVO] Pipeline 100% CPU
-│   ├── pipeline_resultados/            # Saídas reais das Fases 1, 2, 3, 5 e 6
+├── scripts-windows-vic/                # Pipeline Windows independente (CPU e CUDA)
+│   ├── config_gpu.py                   # Configuração, caminhos e validação de partições
+│   ├── leitura_dados.py                # Fase 1
+│   ├── preprocessamento.py             # Fase 2
+│   ├── _svd_metodo_a.py                # Fase 3
+│   ├── hankel_btd_torch.py             # Motor NLS Dogleg e PCG
+│   ├── fase4_hankel_btd.py             # Piloto, benchmark e bancos B/C
+│   ├── geirnaert_svd_mlsvd.py          # SVD/MLSVD por dobra, HRV e similaridade
+│   ├── fase5_atributos_analise.py      # Fase 5
+│   ├── fase6_classificacao.py          # Fase 6
+│   ├── pipeline_resultados/            # Destino padrão das saídas Windows
+│   └── README.md                       # Guia em PowerShell
+├── versao_cpu_linux/                   # Fases 1, 2, 3, 5 e 6 em CPU
+│   ├── pipeline_resultados/            # Saídas por fase
 │   ├── config_cpu.py                   # Caminhos, threads CPU, RAM e DEFAULT_LEADS=('DII',)
 │   ├── leitura_dados.py                # Fase 1: 10k exames, split 70/15/15 por paciente
 │   ├── preprocessamento.py             # Fase 2: Chebyshev II (0,5–40 Hz), Pan-Tompkins, 5 RRIs
 │   ├── _svd_metodo_a.py                # Fase 3: janela fixa 233 am., x_r + Método A
 │   ├── geirnaert_svd_mlsvd.py          # Módulo SVD/MLSVD + HRV/Toeplitz (Geirnaert 2018)
-│   ├── fase5_atributos_analise.py      # Fase 5: CV posto r*, 19 configs + estatística
+│   ├── fase5_atributos_analise.py      # Fase 5: CV posto r*, 19 a 40 configs + estatística
 │   ├── fase6_classificacao.py          # Fase 6: 9 classificadores, K-Fold, GridSearchCV, τ*
-│   ├── executar_pipeline.sh            # Orquestrador sequencial
 │   ├── requirements.txt                # Dependências Python CPU
 │   └── README.md                       # Guia operacional da versão CPU
 ├── logs_e_relatorios/                  # Logs, relatórios, visão geral e apresentações
@@ -197,4 +238,28 @@ pesquisa/
 - [x] Separação 3 vias `70/15/15` por `patient_id` + `GridSearchCV` nos 9 classificadores + 3 ajustes pós-análise (`0,5–40 Hz`, janela fixa `233` am., calibração $\tau^*$).
 - [x] **Reexecução completa `70/15/15` em `DII` com os 3 ajustes ativos:** `F1 = 0,8266` eleito pela Validação com `XGBoost R2`; `F1 = 0,8286` / `AUC-PR = 0,8849` com `LightGBM R2`; extração em `10,88 s`.
 - [x] **Avaliar MLSVD multi-derivação (`K=2`: `DII + V1`)** via `PESQUISA_LEADS="DII,V1"` em `geirnaert_svd_mlsvd.py` sob o mesmo protocolo `70/15/15` ajustado: novo recorde absoluto (**`F1 = 0,8459` / `MCC = 0,8296`** com `LightGBM R1` em `19,35 s`; **`AUC-PR = 0,8906` / `AUC-ROC = 0,9822` / `F1 cal. = 0,8440`** com `XGBoost R2`).
-- [ ] **Fase 4 (Decomposição Tensorial Hankel-BTD — Métodos B e C):** Implementar/importar os bancos `.hdf5` de `B_rapido`, `C_fiel` e `C_rapido` e comparar diretamente com o baseline de SVD (`F1 = 0,8286` em `DII` e `0,8459` em `DII + V1`).
+- [x] Implementar a geração opcional dos bancos `B_rapido`, `C_fiel` e `C_rapido`.
+- [x] Integrar o protocolo 70/15/15 nas seis fases do Windows com configuração própria.
+- [x] Executar a Fase 4 em DII + V1 e comparar os três bancos com o SVD local e a MLSVD sob o mesmo protocolo.
+
+### 29/12/2026 às 18h04 — Registro da comparação no Windows
+
+O usuário concluiu as seis fases em CPU e CUDA (RTX 4060). Dos 10.000 exames selecionados, 9.744 entraram na classificação, com 6.830 no treino, 1.458 na validação e 1.456 no teste. A Fase 6 levou 6.110,76 s para 360 avaliações no Regime 1 e 108 buscas no Regime 2.
+
+Para cada família ou variante, a seleção usou F1 de validação e desempate por F1 médio da CV. Os valores de F1 de teste antes da calibração foram 84,64% para A, 76,38% para Geirnaert, 63,31% para B rápido, 61,18% para C fiel e 61,54% para C rápido. O piloto escolheu (5, 17) para B. Em C fiel, 2.338 exames atingiram o limite sem satisfazer os critérios de parada.
+
+Atualizados [README geral](../README.md#comparação-concluída), [guia Windows](../scripts-windows-vic/README.md#resultados-da-comparação) e [guia Linux](../versao_cpu_linux/README.md). A comparação encerra a rodada. O script opcional `scripts-windows-vic/auditar_btd.py` foi preparado anteriormente e permanece sem execução. Nenhuma fase foi repetida para esta atualização.
+
+### 29/12/2026 às 18h16 — Restauração dos scripts Linux
+
+Por solicitação do usuário, os arquivos `config_cpu.py`, `fase5_atributos_analise.py` e `fase6_classificacao.py` de `versao_cpu_linux/` voltaram ao commit `cc09bd9`. A BTD voltou a ficar desativada por padrão. A restauração também reverteu as mudanças nas análises estatísticas de treino, no cálculo dos pesos do XGBoost por dobra e na ordenação e desempate dos modelos. Considere essas diferenças metodológicas ao interpretar futuras execuções Linux.
+
+Os READMEs geral e Linux e a visão geral passaram a indicar o Windows como ambiente da comparação com BTD. A exclusão anterior de `executar_pipeline.sh` foi preservada. Nenhum experimento foi repetido ou alterado.
+
+### 29/12/2026 às 18h20 — Guia Linux
+
+Restaurado o `versao_cpu_linux/README.md` do commit `cc09bd9` com um único ajuste nas instruções de execução. O guia mantém os comandos Python originais por fase e dispensa o script Bash excluído.
+
+### 29/12/2026 às 18h39 — Restauração do script Bash
+
+Recuperados `versao_cpu_linux/executar_pipeline.sh` e `versao_cpu_linux/README.md` da versão anterior à exclusão em `ecfa849`. O README global voltou a mostrar a execução completa e os exemplos com `PESQUISA_LEADS`. O script mantém a permissão de execução e chama as Fases 1, 2, 3, 5 e 6. A verificação de sintaxe com `bash -n` passou. Nenhuma fase foi executada.

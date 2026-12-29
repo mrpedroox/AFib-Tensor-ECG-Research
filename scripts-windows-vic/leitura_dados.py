@@ -1,29 +1,9 @@
-# -*- coding: utf-8 -*-
-"""
-FASE 1 — Auditoria, Seleção dos 10.000 Exames, Divisão Treino/Teste/Piloto
-         e Leitura em Lotes com Prefetch + Validação Numérica na GPU (CODE-15%)
-
-Pesquisa: Detecção de Fibrilação Atrial a Partir de ECG Usando a Decomposição
-          Tensorial BTD com Batimentos Representativos
-
-Rastreabilidade metodológica:
-- Subamostragem controlada com seed fixa: adaptação de Silvan (2026), Cap. 3, Seção 3.2.
-- Divisão 80/20 por paciente (GroupShuffleSplit): Silvan (2026), Cap. 3, Seção 3.5.
-- Divisão 80/20 estratificada: Braz (2025), Cap. 5, Seção 5.4.
-- Divisão 80/20 por paciente E estratificada (padrão): proposta combinada (StratifiedGroupKFold).
-- Preservação das 12 derivações para piloto K=2 (DII, V1) vs. K=12:
-  Oliveira (2020), Cap. 1 (Seção 1.3), Cap. 5, Cap. 6 e Seção 8.4.3.
-- Subconjunto piloto estratificado dentro do treino (zero vazamento no teste):
-  proposta própria para execução da Regra de Divergências nas Fases 2 a 4.
-- Adaptações CODE-15% (exam_id==0, pareamento por exam_id, ordem das 12 derivações):
-  PhysioNet Challenge 2025 (Seção 2.1) e Ribeiro et al. (2021).
-"""
+"""Fase 1. CODE-15%, divisão por paciente e auditoria em lotes com prefetch."""
 
 from __future__ import annotations
 
 import json
-import os
-import platform
+from contextlib import nullcontext
 import queue
 import threading
 import time
@@ -37,59 +17,57 @@ import torch
 from sklearn.model_selection import StratifiedGroupKFold
 from tqdm import tqdm
 
+from config_gpu import (
+    CODE15_LEADS, medir_vram_pico_mb,
+    DEFAULT_LEADS,
+    configurar_execucao,
+    listar_partes_hdf5,
+    medir_ram_pico_mb,
+    obter_diretorios,
+)
+
 # =============================================================================
 # PARÂMETROS GERAIS DA FASE 1 (TODOS CENTRALIZADOS NO TOPO)
 # =============================================================================
 
-# Caminho da base CODE-15% (detecta automaticamente Windows nativo vs. WSL2)
-if platform.system() == "Linux" and Path("/mnt/d/Faculdade/bolsa/base de dados").exists():
-    BASE_DIR = Path("/mnt/d/Faculdade/bolsa/base de dados")
-else:
-    BASE_DIR = Path(r"D:\Faculdade\bolsa\base de dados")
-
+BASE_DIR, PIPE_DIR = obter_diretorios()
 EXAMS_CSV_PATH = BASE_DIR / "exams.csv"
 
-# Arquivos HDF5 disponíveis
-HDF5_PARTS = [
-    "exams_part0.hdf5",
-    "exams_part1.hdf5",
-    "exams_part17.hdf5",
-]
+# Detecta automaticamente APENAS os arquivos HDF5 presentes na pasta exames/
+HDF5_PARTS = listar_partes_hdf5(BASE_DIR)
 
 # Subpasta onde todas as saídas intermediárias serão salvas
-OUTPUT_DIR = BASE_DIR / "pipeline_resultados" / "fase1"
+OUTPUT_DIR = PIPE_DIR / "fase1"
 
 # Se True, apenas audita exams.csv + cabeçalhos HDF5 (sem extrair os sinais).
-# Altere para False após conferir os números para gerar o HDF5 consolidado.
 APENAS_AUDITORIA = False
 
-# Quantidade total de exames a selecionar (todos os positivos de FA + negativos)
-N_TOTAL_EXAMES = 10_000
+# Quantidade total de exames a selecionar dentre os presentes na pasta exames/
+# (10_000 = protocolo padrão da pesquisa: todos os 974 positivos de FA + 9.026 negativos;
+#  use None se quiser processar absolutamente todos os ~45.779 exames da pasta exames/)
+N_TOTAL_EXAMES: int | None = 10_000
 
 # Política de seleção dos negativos (AF == False):
 # - "all_non_af"      : todos os exames sem FA (FA vs. não-FA, cenário clínico real)
 # - "normal_ecg_only" : apenas normal_ecg==True sem outras 5 anomalias (FA vs. RSN)
 NEGATIVE_POOL_MODE = "all_non_af"
 
-# Ordem oficial das 12 derivações no CODE-15% (Ribeiro et al., 2021)
-CODE15_LEADS = [
-    "DI", "DII", "DIII", "AVR", "AVL", "AVF",
-    "V1", "V2", "V3", "V4", "V5", "V6",
-]
+# Derivações na ordem configurada em PESQUISA_LEADS.
+SELECTED_LEADS = DEFAULT_LEADS
 
-# Par padrão para a variante K=2 (justificado: DII para QRS/P + V1 para ondas f)
+# Par de referência original (mantido apenas para documentação histórica)
 DEFAULT_2_LEADS = ("DII", "V1")
 
 # Subconjunto de 8 derivações independentes (Oliveira, 2020, Seção 8.4.3)
 INDEPENDENT_8_LEADS = ("DI", "DII", "V1", "V2", "V3", "V4", "V5", "V6")
 
-# True (RECOMENDADO): salva as 12 derivações (~1,2-1,4 GB com lzf) para permitir
-# o ensaio piloto K=2 vs. K=12 sem reler os HDF5 brutos.
-# False: salva apenas DEFAULT_2_LEADS.
-SAVE_ALL_12_LEADS = True
+# Salva as derivações selecionadas na ordem configurada.
+# Altere para True somente se quiser salvar todas as 12 derivações no HDF5 da Fase 1.
+SAVE_ALL_12_LEADS = False
 
-# Divisão treino/teste 80/20: padrão metodologicamente mais seguro (por paciente + estratificada)
-TEST_SIZE = 0.20
+# Divisão treino/validação/teste 70/15/15: por paciente + estratificada (0 vazamento)
+VAL_SIZE = 0.15
+TEST_SIZE = 0.15
 
 # Subconjunto piloto para a Regra de Divergências (extraído APENAS do conjunto de treino,
 # preservando a prevalência de FA e sem vazamento de patient_id)
@@ -99,9 +77,9 @@ PILOT_VAL_SIZE = 0.20  # Divisão interna 80/20 do piloto (pilot_train / pilot_v
 # Semente global para reprodutibilidade
 SEED = 42
 
-# Leitura em lotes ordenados + prefetch com memória pinned e checagem na GPU
-READ_BATCH_SIZE = 512      # Exames por lote (512 x 4096 x 12 x 4 B ≈ 96 MB VRAM)
-PREFETCH_BATCHES = 3       # Lotes pré-carregados em memória pinned na RAM
+# Leitura em lotes ordenados + prefetch em RAM para sobrepor leitura e escrita HDF5
+READ_BATCH_SIZE = 512      # Exames por lote (~96 MB em float32)
+PREFETCH_BATCHES = 2       # Lotes pré-carregados em RAM
 HDF5_COMPRESSION = "lzf"   # Compressão rápida; use None se preferir máxima velocidade de disco
 
 # Nomes dos datasets internos dos HDF5 do CODE-15%
@@ -110,27 +88,7 @@ H5_EXAM_ID_KEY = "exam_id"
 
 
 # =============================================================================
-# VERIFICAÇÃO DO AMBIENTE CUDA
-# =============================================================================
-
-def verificar_gpu() -> torch.device:
-    """Confirma que a GPU CUDA está ativa (regra: nenhum cálculo numérico na CPU)."""
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "CUDA não disponível no PyTorch! A regra do pipeline exige GPU para todo "
-            "cálculo numérico. Verifique o driver NVIDIA e a instalação do PyTorch com CUDA."
-        )
-    device = torch.device("cuda:0")
-    props = torch.cuda.get_device_properties(device)
-    print(
-        f"[GPU ATIVA] {props.name} | VRAM: {props.total_memory / (1024**3):.2f} GB "
-        f"| Compute Capability: {props.major}.{props.minor} | PyTorch: {torch.__version__}"
-    )
-    return device
-
-
-# =============================================================================
-# FUNÇÕES DE METADADOS E AUDITORIA (ORQUESTRAÇÃO E I/O EM CPU)
+# FUNÇÕES DE METADADOS E AUDITORIA
 # =============================================================================
 
 def normalizar_booleano(serie: pd.Series) -> pd.Series:
@@ -155,12 +113,18 @@ def mapear_arquivos_hdf5(base_dir: Path, parts: List[str]) -> Tuple[pd.DataFrame
     registros = []
     resumo_arquivos = {}
 
+    if not parts:
+        raise FileNotFoundError(
+            f"Nenhum arquivo HDF5 de exames encontrado na pasta: {base_dir}"
+        )
+
     for nome_arquivo in parts:
         caminho = base_dir / nome_arquivo
         if not caminho.exists():
             raise FileNotFoundError(
                 f"Arquivo HDF5 não encontrado: {caminho}\n"
-                f"Verifique BASE_DIR ({base_dir}) e HDF5_PARTS."
+                f"Coloque os arquivos da CODE-15% em '{base_dir}' ou defina:\n"
+                f"  export PESQUISA_BASE_DIR=\"/caminho/para/base_code15\""
             )
 
         with h5py.File(caminho, "r") as f:
@@ -205,7 +169,10 @@ def mapear_arquivos_hdf5(base_dir: Path, parts: List[str]) -> Tuple[pd.DataFrame
 def carregar_e_cruzar_metadados(csv_path: Path, df_mapa_h5: pd.DataFrame) -> pd.DataFrame:
     """Carrega exams.csv e realiza junção exata por exam_id com os índices físicos dos HDF5."""
     if not csv_path.exists():
-        raise FileNotFoundError(f"Arquivo não encontrado: {csv_path}")
+        raise FileNotFoundError(
+            f"Arquivo não encontrado: {csv_path}\n"
+            f"Defina PESQUISA_BASE_DIR apontando para o diretório da CODE-15%."
+        )
 
     df_csv = pd.read_csv(csv_path)
     print(f"Colunas encontradas em exams.csv ({len(df_csv.columns)}): {list(df_csv.columns)}")
@@ -236,9 +203,9 @@ def carregar_e_cruzar_metadados(csv_path: Path, df_mapa_h5: pd.DataFrame) -> pd.
 def imprimir_relatorio_auditoria(
     df: pd.DataFrame, resumo_arquivos: Dict, n_alvo: int
 ) -> Dict:
-    """Exibe contagem exata de positivos de FA nas 3 partes e impacto do desbalanceamento."""
+    """Exibe contagem exata de positivos de FA nas partes disponíveis e impacto do desbalanceamento."""
     print("\n" + "=" * 80)
-    print("RELATÓRIO DE AUDITORIA — CODE-15% (exams_part0, part1, part17)")
+    print(f"RELATÓRIO DE AUDITORIA — CODE-15% ({', '.join(resumo_arquivos.keys())})")
     print("=" * 80)
 
     print("\n1) Arquivos HDF5:")
@@ -272,7 +239,7 @@ def imprimir_relatorio_auditoria(
     resumo_partes["pct_AF"] = 100.0 * resumo_partes["positivos_AF"] / resumo_partes["exames"]
     print(resumo_partes.to_string(index=False))
 
-    print("\n3) Consolidado nas 3 partes:")
+    print("\n3) Consolidado nas partes lidas:")
     print(f"   - Total de exames válidos pareados : {n_total:,}")
     print(f"   - Positivos de FA (AF=True)        : {n_pos:,} ({prev_global:.2f}%)")
     print(f"   - Negativos de FA (AF=False)       : {n_neg:,} ({100.0 - prev_global:.2f}%)")
@@ -293,11 +260,12 @@ def imprimir_relatorio_auditoria(
         print(f"   - Com alguma das outras 5 anomalias        : {n_out:,} ({100*n_out/max(n_neg,1):.2f}%)")
         print(f"   - Outros achados (nem normal nem 6 classes): {n_rest:,} ({100*n_rest/max(n_neg,1):.2f}%)")
 
-    n_neg_proj = max(n_alvo - n_pos, 0)
-    prev_sub = 100.0 * min(n_pos, n_alvo) / max(n_alvo, 1)
-    razao = n_neg_proj / max(min(n_pos, n_alvo), 1)
-    print(f"\n5) Projeção para {n_alvo:,} exames (todos os positivos + amostra de negativos):")
-    print(f"   - Positivos FA : {min(n_pos, n_alvo):,} ({prev_sub:.2f}%)")
+    n_alvo_ef = n_total if (n_alvo is None or n_alvo > n_total) else n_alvo
+    n_neg_proj = max(n_alvo_ef - min(n_pos, n_alvo_ef), 0)
+    prev_sub = 100.0 * min(n_pos, n_alvo_ef) / max(n_alvo_ef, 1)
+    razao = n_neg_proj / max(min(n_pos, n_alvo_ef), 1)
+    print(f"\n5) Projeção para {n_alvo_ef:,} exames (todos os positivos + amostra de negativos):")
+    print(f"   - Positivos FA : {min(n_pos, n_alvo_ef):,} ({prev_sub:.2f}%)")
     print(f"   - Negativos    : {n_neg_proj:,} ({100.0 - prev_sub:.2f}%)")
     print(f"   - Razão neg:pos: {razao:.2f} : 1")
     print("=" * 80 + "\n")
@@ -317,11 +285,21 @@ def imprimir_relatorio_auditoria(
 
 def selecionar_exames(
     df: pd.DataFrame,
-    n_total_exames: int,
+    n_total_exames: int | None,
     negative_pool_mode: str,
     seed: int,
 ) -> pd.DataFrame:
-    """Seleciona todos os positivos de FA e completa até n_total_exames com negativos."""
+    """Seleciona todos os positivos de FA e completa até n_total_exames com negativos (ou todos se None)."""
+    if n_total_exames is None:
+        df_sel = df.copy()
+        if negative_pool_mode == "normal_ecg_only":
+            outras = [c for c in ["1dAVb", "RBBB", "LBBB", "SB", "ST"] if c in df_sel.columns]
+            mask_neg_ok = df_sel["normal_ecg"] & (~df_sel[outras].any(axis=1) if outras else True)
+            df_sel = df_sel[df_sel["AF"] | mask_neg_ok].copy()
+        df_sel = df_sel.sort_values(["h5_file", "h5_row_idx"], kind="mergesort").reset_index(drop=True)
+        df_sel["sample_idx"] = np.arange(len(df_sel), dtype=np.int64)
+        return df_sel
+
     df_pos = df[df["AF"]].copy()
     n_pos = len(df_pos)
 
@@ -342,10 +320,13 @@ def selecionar_exames(
             raise ValueError(f"NEGATIVE_POOL_MODE inválido: {negative_pool_mode}")
 
         if len(df_neg_pool) < n_neg_needed:
-            raise ValueError(
-                f"Pool de negativos ({len(df_neg_pool):,}) menor que o necessário ({n_neg_needed:,})."
+            print(
+                f"[AVISO] Pool de negativos ({len(df_neg_pool):,}) menor que o solicitado "
+                f"({n_neg_needed:,}); selecionando todos os negativos disponíveis."
             )
-        df_neg_sel = df_neg_pool.sample(n=n_neg_needed, random_state=seed)
+            df_neg_sel = df_neg_pool
+        else:
+            df_neg_sel = df_neg_pool.sample(n=n_neg_needed, random_state=seed)
         df_sel = pd.concat([df_pos, df_neg_sel], ignore_index=True)
 
     # Ordenação física por arquivo e linha crescente para leitura sequencial no h5py
@@ -357,18 +338,34 @@ def selecionar_exames(
 def _melhor_split_group_stratified(
     y: np.ndarray, groups: np.ndarray, test_size: float, seed: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Escolhe a dobra do StratifiedGroupKFold mais próxima de test_size e da taxa global."""
+    """Escolhe a partição do StratifiedGroupKFold mais próxima de test_size e da taxa global."""
     n = len(y)
-    n_splits = int(round(1.0 / test_size))
-    if not np.isclose(1.0 / n_splits, test_size, atol=1e-6):
-        raise ValueError(f"1/test_size deve ser inteiro (recebido test_size={test_size}).")
+    n_p_pos = int(np.unique(groups[y == 1]).size)
+    n_p_neg = int(np.unique(groups[y == 0]).size)
+    max_splits = max(2, min(20, n_p_pos, n_p_neg))
+
+    inv = 1.0 / test_size
+    if np.isclose(inv, round(inv), atol=1e-6) and int(round(inv)) <= max_splits:
+        n_splits = int(round(inv))
+        k_folds = 1
+    else:
+        n_splits = max_splits
+        k_folds = max(1, min(n_splits - 1, int(round(test_size * n_splits))))
 
     taxa_global = y.mean()
     sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = [te_idx for _, te_idx in sgkf.split(np.zeros(n), y, groups)]
+    all_idx = np.arange(n, dtype=np.int64)
+
     melhor_score = float("inf")
     melhor_par = None
 
-    for tr_idx, te_idx in sgkf.split(np.zeros(n), y, groups):
+    for start in range(n_splits):
+        sel = [folds[(start + j) % n_splits] for j in range(k_folds)]
+        te_idx = np.sort(np.concatenate(sel))
+        mask_te = np.zeros(n, dtype=bool)
+        mask_te[te_idx] = True
+        tr_idx = all_idx[~mask_te]
         score = abs(len(te_idx) / n - test_size) + 2.0 * abs(y[te_idx].mean() - taxa_global)
         if score < melhor_score:
             melhor_score = score
@@ -378,15 +375,80 @@ def _melhor_split_group_stratified(
     return melhor_par
 
 
+def _melhor_split_3vias_group_stratified(
+    y: np.ndarray, groups: np.ndarray, val_size: float, test_size: float, seed: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Divide o dataset em 3 conjuntos disjuntos (train / val / test) agrupados por patient_id
+    e estratificados por AF, minimizando o desvio das proporções e da prevalência global.
+    """
+    if not (0.0 < val_size < 1.0 and 0.0 < test_size < 1.0 and (val_size + test_size) < 1.0):
+        raise ValueError(f"Proporções inválidas: val_size={val_size}, test_size={test_size}.")
+
+    n = len(y)
+    n_p_pos = int(np.unique(groups[y == 1]).size)
+    n_p_neg = int(np.unique(groups[y == 0]).size)
+    n_splits = min(20, n_p_pos, n_p_neg)
+    if n_splits < 3:
+        raise ValueError(
+            f"Pacientes insuficientes por classe para split 3 vias (pos={n_p_pos}, neg={n_p_neg})."
+        )
+
+    k_test = max(1, int(round(test_size * n_splits)))
+    k_val = max(1, int(round(val_size * n_splits)))
+    while k_test + k_val >= n_splits:
+        if k_val >= k_test and k_val > 1:
+            k_val -= 1
+        elif k_test > 1:
+            k_test -= 1
+        else:
+            break
+
+    taxa_global = y.mean()
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = [te_idx for _, te_idx in sgkf.split(np.zeros(n), y, groups)]
+    all_idx = np.arange(n, dtype=np.int64)
+
+    melhor_score = float("inf")
+    melhor_tripla = None
+
+    for start in range(n_splits):
+        val_blocks = [folds[(start + j) % n_splits] for j in range(k_val)]
+        test_blocks = [folds[(start + k_val + j) % n_splits] for j in range(k_test)]
+
+        val_idx = np.sort(np.concatenate(val_blocks))
+        test_idx = np.sort(np.concatenate(test_blocks))
+
+        mask_used = np.zeros(n, dtype=bool)
+        mask_used[val_idx] = True
+        mask_used[test_idx] = True
+        train_idx = all_idx[~mask_used]
+
+        score = (
+            abs(len(val_idx) / n - val_size)
+            + abs(len(test_idx) / n - test_size)
+            + 2.0 * abs(y[val_idx].mean() - taxa_global)
+            + 2.0 * abs(y[test_idx].mean() - taxa_global)
+        )
+        if score < melhor_score:
+            melhor_score = score
+            melhor_tripla = (train_idx, val_idx, test_idx)
+
+    assert melhor_tripla is not None
+    return melhor_tripla
+
+
 def atribuir_divisoes_e_piloto(
     df_sel: pd.DataFrame,
+    val_size: float,
     test_size: float,
     pilot_target: int,
     pilot_val_size: float,
     seed: int,
 ) -> pd.DataFrame:
     """
-    1) Cria divisão treino/teste 80/20 por patient_id e estratificada (imutável para todos os métodos).
+    1) Cria divisão treino/validação/teste (padrão 70/15/15) por patient_id e estratificada
+       (imutável para todos os métodos, com zero sobreposição de pacientes).
     2) Cria subconjunto piloto (~pilot_target exames) ESTRITAMENTE dentro do treino,
        por paciente e estratificado, com divisão interna 80/20 (pilot_train / pilot_val)
        para o ensaio piloto da Regra de Divergências nas Fases 2 a 4.
@@ -394,31 +456,37 @@ def atribuir_divisoes_e_piloto(
     y = df_sel["AF"].astype(int).to_numpy()
     groups = df_sel["patient_id"].to_numpy()
 
-    train_idx, test_idx = _melhor_split_group_stratified(y, groups, test_size, seed)
+    train_idx, val_idx, test_idx = _melhor_split_3vias_group_stratified(
+        y, groups, val_size=val_size, test_size=test_size, seed=seed
+    )
 
     split_col = np.empty(len(df_sel), dtype=object)
     split_col[train_idx] = "train"
+    split_col[val_idx] = "val"
     split_col[test_idx] = "test"
     df_sel["split"] = split_col
 
-    # Garantia rígida de zero vazamento de paciente entre treino e teste
+    # Garantia rígida de zero vazamento de paciente entre treino, validação e teste
     pac_tr = set(df_sel.loc[df_sel["split"] == "train", "patient_id"])
+    pac_va = set(df_sel.loc[df_sel["split"] == "val", "patient_id"])
     pac_te = set(df_sel.loc[df_sel["split"] == "test", "patient_id"])
+    assert len(pac_tr & pac_va) == 0, "Vazamento de patient_id entre treino e validação!"
     assert len(pac_tr & pac_te) == 0, "Vazamento de patient_id entre treino e teste!"
+    assert len(pac_va & pac_te) == 0, "Vazamento de patient_id entre validação e teste!"
 
-    # --- Construção do subconjunto piloto dentro do treino ---
+    # --- Construção do subconjunto piloto estritamente dentro do treino ---
     df_train = df_sel[df_sel["split"] == "train"].copy()
+    pilot_eff = min(pilot_target, len(df_train))
     rng = np.random.default_rng(seed + 101)
 
-    # Agrupa por paciente no treino, mantendo todos os exames de cada paciente escolhido juntos
     pac_info = (
         df_train.groupby("patient_id")
         .agg(n_exames=("exam_id", "count"), tem_af=("AF", "any"))
         .reset_index()
     )
     prev_train = df_train["AF"].mean()
-    alvo_af = int(round(pilot_target * prev_train))
-    alvo_nao_af = pilot_target - alvo_af
+    alvo_af = max(int(round(pilot_eff * prev_train)), min(5, int(pac_info["tem_af"].sum())))
+    alvo_nao_af = max(pilot_eff - alvo_af, 1)
 
     def _amostrar_pacientes(df_p: pd.DataFrame, alvo_exames: int) -> set:
         ordem = rng.permutation(len(df_p))
@@ -453,10 +521,11 @@ def atribuir_divisoes_e_piloto(
     pac_ptr = set(df_sel.loc[df_sel["pilot_split"] == "pilot_train", "patient_id"])
     pac_pva = set(df_sel.loc[df_sel["pilot_split"] == "pilot_val", "patient_id"])
     assert len(pac_ptr & pac_pva) == 0, "Vazamento de patient_id dentro do piloto!"
+    assert len((pac_ptr | pac_pva) & pac_va) == 0, "Vazamento entre piloto e validação!"
     assert len((pac_ptr | pac_pva) & pac_te) == 0, "Vazamento entre piloto e teste!"
 
-    print("Divisão treino/teste (group_stratified — por patient_id e estratificada):")
-    for tag in ("train", "test"):
+    print("Divisão treino/validação/teste (group_stratified — por patient_id e estratificada):")
+    for tag in ("train", "val", "test"):
         m = df_sel["split"] == tag
         print(
             f"  - {tag:5s}: {m.sum():,} exames ({100*m.mean():.2f}%) | "
@@ -469,16 +538,19 @@ def atribuir_divisoes_e_piloto(
             f"  - {tag:11s}: {m.sum():,} exames | "
             f"FA={df_sel.loc[m, 'AF'].sum():,} ({100*df_sel.loc[m, 'AF'].mean():.2f}%)"
         )
-    print("  - Pacientes compartilhados treino∩teste: 0 | piloto∩teste: 0 | pilot_train∩pilot_val: 0")
+    print(
+        "  - Pacientes compartilhados treino∩val: 0 | treino∩teste: 0 | val∩teste: 0 | "
+        "piloto∩val: 0 | piloto∩teste: 0"
+    )
 
     return df_sel
 
 
 # =============================================================================
-# LEITURA EM LOTES ORDENADOS + PREFETCH PINNED + VALIDAÇÃO NUMÉRICA 100% GPU
+# LEITURA EM LOTES ORDENADOS + PREFETCH EM RAM + VALIDAÇÃO NUMÉRICA
 # =============================================================================
 
-def extrair_sinais_com_prefetch_e_validacao_gpu(
+def extrair_sinais_com_prefetch_e_validacao(
     df_sel: pd.DataFrame,
     base_dir: Path,
     out_h5_path: Path,
@@ -489,14 +561,7 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
     compression: str | None,
     device: torch.device,
 ) -> Dict:
-    """
-    Pipeline com sobreposição de I/O e GPU:
-    - Thread produtora (CPU/I/O): lê lotes com índices estritamente ordenados do HDF5
-      e aloca em memória pinned (page-locked) para cópia DMA assíncrona.
-    - Thread principal: transfere assincronamente para a GPU (non_blocking=True) para
-      executar todas as verificações numéricas (traçados nulos, NaN, Inf) 100% na GPU
-      enquanto grava o lote no HDF5 consolidado.
-    """
+    """Sobrepõe leitura à validação dos lotes e acumula totais no dispositivo."""
     n_total = len(df_sel)
     n_leads = len(lead_indices)
 
@@ -515,7 +580,6 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
                 h5_rows = grupo["h5_row_idx"].to_numpy(dtype=np.int64)
                 out_rows = grupo["sample_idx"].to_numpy(dtype=np.int64)
 
-                # Exigência do h5py: índices estritamente crescentes
                 if len(h5_rows) > 1 and not np.all(np.diff(h5_rows) > 0):
                     raise ValueError(f"Índices HDF5 não ordenados para {h5_name}.")
 
@@ -529,16 +593,16 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
                         if (out_end - out_start) != len(idx_lote):
                             raise RuntimeError("Índices de saída não contíguos no lote.")
 
-                        # Apenas I/O de disco (sem cálculos numéricos na CPU)
                         sinais_np = np.asarray(ds_in[idx_lote, :, :], dtype=np.float32)
-                        if n_leads < sinais_np.shape[2]:
+                        if list(lead_indices) != list(range(sinais_np.shape[2])):
                             sinais_np = np.ascontiguousarray(sinais_np[:, :, lead_indices])
                         else:
                             sinais_np = np.ascontiguousarray(sinais_np)
 
-                        # Coloca em tensor CPU pinned para transferência DMA rápida à GPU
-                        sinais_pinned = torch.from_numpy(sinais_np).pin_memory()
-                        fila.put((out_start, out_end, sinais_pinned))
+                        lote = torch.from_numpy(sinais_np)
+                        if device.type == "cuda":
+                            lote = lote.pin_memory()
+                        fila.put((out_start, out_end, lote))
         except BaseException as exc:
             erro_produtor.append(exc)
         finally:
@@ -546,22 +610,16 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
 
     t0 = time.perf_counter()
 
-    # Acumuladores de auditoria numérica mantidos 100% na GPU (sem sincronização por lote)
-    gpu_all_zero_count = torch.zeros((), dtype=torch.int64, device=device)
-    gpu_nan_count = torch.zeros((), dtype=torch.int64, device=device)
-    gpu_inf_count = torch.zeros((), dtype=torch.int64, device=device)
-    gpu_dii_v1_zero_count = torch.zeros((), dtype=torch.int64, device=device)
+    stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
+    contagens = torch.zeros(4, dtype=torch.int64, device=device)
 
-    # Índices de DII e V1 dentro das derivações salvas (se presentes)
-    dii_v1_idx_gpu = None
-    if all(l in lead_names for l in DEFAULT_2_LEADS):
-        dii_v1_idx_gpu = torch.tensor(
-            [lead_names.index(l) for l in DEFAULT_2_LEADS],
-            dtype=torch.long,
-            device=device,
+    sel_leads_idx_t = None
+    if all(l in lead_names for l in SELECTED_LEADS):
+        sel_leads_idx_t = torch.tensor(
+            [lead_names.index(l) for l in SELECTED_LEADS], dtype=torch.long, device=device
         )
-
-    stream_validacao = torch.cuda.Stream(device=device)
+    if stream is not None:
+        stream.wait_stream(torch.cuda.current_stream(device))
 
     thread_prod = threading.Thread(target=produtor, daemon=True)
     thread_prod.start()
@@ -580,6 +638,12 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
         f_out.create_dataset("exam_id", data=df_sel["exam_id"].to_numpy(dtype=np.int64))
         f_out.create_dataset("patient_id", data=df_sel["patient_id"].to_numpy(dtype=np.int64))
         f_out.create_dataset("AF", data=df_sel["AF"].to_numpy(dtype=np.uint8))
+        # Código da divisão principal: 0=train, 1=val, 2=test
+        split_code = np.zeros(n_total, dtype=np.uint8)
+        split_code[df_sel["split"] == "val"] = 1
+        split_code[df_sel["split"] == "test"] = 2
+        f_out.create_dataset("split_code", data=split_code)
+        f_out.create_dataset("is_val", data=(df_sel["split"] == "val").to_numpy(dtype=np.uint8))
         f_out.create_dataset("is_test", data=(df_sel["split"] == "test").to_numpy(dtype=np.uint8))
         f_out.create_dataset("is_pilot", data=df_sel["is_pilot"].to_numpy(dtype=np.uint8))
         # Código do piloto: 0=fora, 1=pilot_train, 2=pilot_val
@@ -592,64 +656,65 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
         f_out.attrs["fs_hz"] = 400
         f_out.attrs["lead_names"] = json.dumps(lead_names)
         f_out.attrs["lead_indices_code15"] = np.asarray(lead_indices, dtype=np.int32)
+        f_out.attrs["selected_leads"] = json.dumps(list(SELECTED_LEADS))
         f_out.attrs["default_2_leads"] = json.dumps(list(DEFAULT_2_LEADS))
         f_out.attrs["independent_8_leads"] = json.dumps(list(INDEPENDENT_8_LEADS))
-        f_out.attrs["split_mode"] = "group_stratified"
+        f_out.attrs["split_mode"] = "group_stratified_train_val_test"
+        f_out.attrs["split_ratios"] = json.dumps({
+            "train": round(1.0 - VAL_SIZE - TEST_SIZE, 4),
+            "val": VAL_SIZE,
+            "test": TEST_SIZE,
+        })
         f_out.attrs["negative_pool_mode"] = NEGATIVE_POOL_MODE
         f_out.attrs["seed"] = SEED
+        f_out.attrs["compute_backend"] = device.type
 
-        with tqdm(total=n_total, desc="Lendo HDF5 + validando na GPU", unit="exame") as pbar:
+        with tqdm(total=n_total, desc=f"Lendo HDF5 + validando em {device}", unit="exame") as pbar:
             while True:
                 item = fila.get()
                 if item is sentinela:
                     break
-                out_start, out_end, sinais_pinned = item
-
-                # 1) Verificação numérica assíncrona 100% na GPU
-                with torch.cuda.stream(stream_validacao):
-                    x_gpu = sinais_pinned.to(device, non_blocking=True)
-                    gpu_all_zero_count += torch.all(x_gpu == 0.0, dim=(1, 2)).sum()
-                    gpu_nan_count += torch.isnan(x_gpu).any(dim=(1, 2)).sum()
-                    gpu_inf_count += torch.isinf(x_gpu).any(dim=(1, 2)).sum()
-                    if dii_v1_idx_gpu is not None:
-                        x_2 = x_gpu.index_select(2, dii_v1_idx_gpu)
-                        gpu_dii_v1_zero_count += torch.all(x_2 == 0.0, dim=(1, 2)).sum()
-
-                # 2) Escrita sequencial no HDF5 em paralelo com o cálculo da GPU
-                ds_tracings[out_start:out_end, :, :] = sinais_pinned.numpy()
+                out_start, out_end, lote = item
+                contexto = torch.cuda.stream(stream) if stream is not None else nullcontext()
+                with torch.no_grad(), contexto:
+                    x = lote.to(device, non_blocking=True)
+                    contagens[0] += (x == 0).all(dim=(1, 2)).sum()
+                    contagens[1] += torch.isnan(x).any(dim=(1, 2)).sum()
+                    contagens[2] += torch.isinf(x).any(dim=(1, 2)).sum()
+                    if sel_leads_idx_t is not None:
+                        x_sel = x.index_select(2, sel_leads_idx_t)
+                        contagens[3] += (x_sel == 0).all(dim=(1, 2)).sum()
+                ds_tracings[out_start:out_end, :, :] = lote.numpy()
                 pbar.update(out_end - out_start)
 
-    # Sincronização única ao final de todos os lotes
-    stream_validacao.synchronize()
+    if stream is not None:
+        stream.synchronize()
+    n_all_zero, n_nan, n_inf, n_sel_leads_zero = contagens.tolist()
     thread_prod.join()
     if erro_produtor:
         raise erro_produtor[0]
 
-    n_all_zero = int(gpu_all_zero_count.item())
-    n_nan = int(gpu_nan_count.item())
-    n_inf = int(gpu_inf_count.item())
-    n_dii_v1_zero = int(gpu_dii_v1_zero_count.item())
-    vram_pico_mb = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
-
+    ram_pico_mb = medir_ram_pico_mb()
     tempo_s = time.perf_counter() - t0
     tamanho_mb = out_h5_path.stat().st_size / (1024 ** 2)
 
     print(f"\nExtração concluída em {tempo_s:.2f} s ({n_total / max(tempo_s, 1e-6):.1f} exames/s).")
-    print(f"Arquivo salvo: {out_h5_path} ({tamanho_mb:.1f} MB | shape=({n_total}, {n_samples}, {n_leads}))")
+    print(f"Arquivo salvo: {out_h5_path} ({tamanho_mb:.1f} MB | shape=({n_total}, {n_samples}, {n_leads}) | leads={lead_names})")
     print(
-        f"Auditoria numérica 100% GPU | Pico VRAM: {vram_pico_mb:.1f} MB\n"
+        f"Auditoria numérica {device} | Pico RAM: {ram_pico_mb:.1f} MB\n"
         f"  - Exames 100% nulos (todas as derivações salvas): {n_all_zero}\n"
-        f"  - Exames 100% nulos em {DEFAULT_2_LEADS}         : {n_dii_v1_zero}\n"
+        f"  - Exames 100% nulos em {list(SELECTED_LEADS)}   : {n_sel_leads_zero}\n"
         f"  - Exames com NaN: {n_nan} | Exames com Inf: {n_inf}"
     )
 
     return {
         "tempo_extracao_s": round(tempo_s, 3),
+        "vram_pico_torch_mb": medir_vram_pico_mb(device),
         "tamanho_h5_mb": round(tamanho_mb, 2),
         "shape_salvo": [n_total, n_samples, n_leads],
-        "vram_pico_mb": round(vram_pico_mb, 2),
+        "ram_pico_mb": round(ram_pico_mb, 2),
         "n_sinais_totalmente_nulos": n_all_zero,
-        "n_sinais_nulos_dii_v1": n_dii_v1_zero,
+        "n_sinais_nulos_selected_leads": n_sel_leads_zero,
         "n_sinais_com_nan": n_nan,
         "n_sinais_com_inf": n_inf,
     }
@@ -661,19 +726,21 @@ def extrair_sinais_com_prefetch_e_validacao_gpu(
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    device = verificar_gpu()
+    device, _ = configurar_execucao(seed=SEED)
 
     if SAVE_ALL_12_LEADS:
         lead_names = list(CODE15_LEADS)
         lead_indices = list(range(len(CODE15_LEADS)))
     else:
-        for lead in DEFAULT_2_LEADS:
+        for lead in SELECTED_LEADS:
             if lead not in CODE15_LEADS:
                 raise ValueError(f"Derivação inválida: {lead}")
-        lead_names = list(DEFAULT_2_LEADS)
+        lead_names = list(SELECTED_LEADS)
         lead_indices = [CODE15_LEADS.index(l) for l in lead_names]
 
-    print(f"Diretório base: {BASE_DIR}")
+    print(f"Derivações configuradas : {lead_names} (K={len(lead_names)})")
+    print(f"Diretório base (entrada): {BASE_DIR}")
+    print(f"Diretório de resultados : {OUTPUT_DIR}")
     print("Mapeando índices físicos (exam_id) nos arquivos HDF5...")
     df_mapa_h5, resumo_arquivos = mapear_arquivos_hdf5(BASE_DIR, HDF5_PARTS)
 
@@ -692,9 +759,10 @@ def main() -> None:
                     "N_TOTAL_EXAMES": N_TOTAL_EXAMES,
                     "NEGATIVE_POOL_MODE": NEGATIVE_POOL_MODE,
                     "SAVE_ALL_12_LEADS": SAVE_ALL_12_LEADS,
-                    "DEFAULT_2_LEADS": list(DEFAULT_2_LEADS),
+                    "SELECTED_LEADS": list(SELECTED_LEADS),
                     "PILOT_TARGET_EXAMS": PILOT_TARGET_EXAMS,
                     "SEED": SEED,
+                    "BACKEND": device.type,
                 },
             },
             f,
@@ -711,7 +779,8 @@ def main() -> None:
         )
         return
 
-    print(f"\nSelecionando {N_TOTAL_EXAMES:,} exames (modo negativos: {NEGATIVE_POOL_MODE})...")
+    alvo_txt = f"{N_TOTAL_EXAMES:,}" if N_TOTAL_EXAMES is not None else f"TODOS ({len(df_completo):,})"
+    print(f"\nSelecionando {alvo_txt} exames da pasta '{BASE_DIR.name}' (modo negativos: {NEGATIVE_POOL_MODE})...")
     df_sel = selecionar_exames(
         df=df_completo,
         n_total_exames=N_TOTAL_EXAMES,
@@ -721,6 +790,7 @@ def main() -> None:
 
     df_sel = atribuir_divisoes_e_piloto(
         df_sel=df_sel,
+        val_size=VAL_SIZE,
         test_size=TEST_SIZE,
         pilot_target=PILOT_TARGET_EXAMS,
         pilot_val_size=PILOT_VAL_SIZE,
@@ -728,7 +798,7 @@ def main() -> None:
     )
 
     out_h5_path = OUTPUT_DIR / "fase1_exames_selecionados.hdf5"
-    stats_extracao = extrair_sinais_com_prefetch_e_validacao_gpu(
+    stats_extracao = extrair_sinais_com_prefetch_e_validacao(
         df_sel=df_sel,
         base_dir=BASE_DIR,
         out_h5_path=out_h5_path,
@@ -736,8 +806,7 @@ def main() -> None:
         lead_names=lead_names,
         batch_size=READ_BATCH_SIZE,
         prefetch_batches=PREFETCH_BATCHES,
-        compression=HDF5_COMPRESSION,
-        device=device,
+        compression=HDF5_COMPRESSION, device=device,
     )
 
     meta_csv_path = OUTPUT_DIR / "fase1_metadados.csv"
@@ -752,12 +821,18 @@ def main() -> None:
                 "auditoria": stats_auditoria,
                 "extracao": stats_extracao,
                 "lead_names_salvas": lead_names,
-                "split_mode": "group_stratified",
+                "split_mode": "group_stratified_train_val_test",
+                "val_size": VAL_SIZE,
+                "test_size": TEST_SIZE,
                 "negative_pool_mode": NEGATIVE_POOL_MODE,
                 "n_exames_selecionados": int(len(df_sel)),
+                "n_train": int((df_sel["split"] == "train").sum()),
+                "n_val": int((df_sel["split"] == "val").sum()),
+                "n_test": int((df_sel["split"] == "test").sum()),
                 "n_pos_selecionados": int(df_sel["AF"].sum()),
                 "n_neg_selecionados": int((~df_sel["AF"]).sum()),
                 "n_pilot_total": int(df_sel["is_pilot"].sum()),
+                "backend": device.type,
             },
             f,
             indent=2,
