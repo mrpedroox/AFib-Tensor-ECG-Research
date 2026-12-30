@@ -108,7 +108,7 @@
     SVD Local vs. Subespaços de Geirnaert et al. (2018)}\\[10pt]
     {\small\color{SlateText}
     \textbf{Data da Execução Experimental:} 02/12/2026 (01:22--02:08) \quad|\quad
-    \textbf{Atualização Documental:} 02/12/2026\\
+    \textbf{Atualização Documental:} 04/12/2026\\
     \textbf{Base de Dados:} CODE-15\% ($10.000$ exames amostrados; $9.736$ válidos pós-controle de qualidade; $9{,}70\%$ FA)\\
     \textbf{Configuração de Sinal:} 1 única derivação (\texttt{DII}, $K=1$), $400\,\text{Hz}$, janela fixa $[-250\,\text{ms}, +330\,\text{ms}]$ ($233$ amostras)\\
     \textbf{Ambiente Computacional:} Linux 100\% CPU multi-core (AMD Ryzen 7 7730U --- 8 núcleos / 16 threads, sem GPU)
@@ -122,7 +122,7 @@ Mesmo operando com \textbf{uma única derivação (\texttt{DII}, $K=1$)} e elimi
 \end{execbox}
 
 \begin{warnbox}[Nota sobre Atualização Arquitetural Mais Recente no Código]
-Os resultados numéricos reportados nas Seções~\ref{sec:desempenho} a~\ref{sec:erros} referem-se à bateria experimental completa em \texttt{DII} com partição \textbf{80/20} por \texttt{patient\_id}. Subsequentemente, o código em \texttt{versao\_cpu\_linux/} foi atualizado e validado (em teste sintético fim a fim) para adotar \textbf{separação explícita em 3 vias Treino / Validação / Teste (70\% / 15\% / 15\%)} sem sobreposição de pacientes e \texttt{GridSearchCV} nos \textbf{9 classificadores} (incluindo \texttt{SVM} e \texttt{GradientBoosting}), pronto para nova execução sobre \texttt{exames/}, inclusive em modo multi-derivação MLSVD via \texttt{PESQUISA\_LEADS="DII,V1"}.
+Os resultados numéricos reportados nas Seções~\ref{sec:desempenho} a~\ref{sec:erros} referem-se à bateria experimental completa em \texttt{DII} com partição \textbf{80/20} por \texttt{patient\_id}. Subsequentemente, o código em \texttt{versao\_cpu\_linux/} foi atualizado e executado na base real com \textbf{separação explícita em 3 vias Treino / Validação / Teste (70\% / 15\% / 15\%)} sem sobreposição de pacientes, \texttt{GridSearchCV} nos \textbf{9 classificadores} e calibração de limiar $\tau^*$ na Validação --- tanto em canal único (\texttt{DII}) quanto em modo multi-derivação MLSVD (\texttt{DII + V1}), cujos resultados consolidados foram adicionados na Seção~\ref{sec:evolucao_70_15_15}.
 \end{warnbox}
 
 % =============================================================================
@@ -540,5 +540,42 @@ Outros Achados Anormais & 902 & 48 (5,32\%) & 65 (7,21\%) & \textbf{34 (3,77\%)}
         \item \emph{Experimento MLSVD multi-derivação (\texttt{PESQUISA\_LEADS="DII,V1"}):} Acionar a Eq.~\eqref{eq:mlsvd}--\eqref{eq:proj_mlsvd} sobre a CODE-15\% para quantificar o ganho real do subespaço tensorial 3D.
     \end{itemize}
 \end{enumerate}
+
+% =============================================================================
+\section{Atualização Experimental: Protocolo 70/15/15 Ajustado (\texttt{DII} vs. \texttt{DII + V1} MLSVD)}
+\label{sec:evolucao_70_15_15}
+% =============================================================================
+
+Dando sequência aos experimentos propostos na Seção~\ref{sec:conclusoes}, foram concluídas três novas baterias completas na base CODE-15\% sob o protocolo rigoroso em \textbf{3 vias Treino / Validação / Teste (70\% / 15\% / 15\%)} agrupado por \texttt{patient\_id} (\textbf{zero vazamento}) e \texttt{GridSearchCV} nos \textbf{9 classificadores}:
+
+\begin{enumerate}
+    \item \textbf{Rodada 3 (\texttt{DII}, 70/15/15 pré-ajustes):} Com $6.826$ exames de treino, $1.455$ de validação e $1.456$ de teste ($r^*=18$), o modelo eleito pela validação (\texttt{k\_rri\_svd\_all\_compact} + \texttt{LightGBM R2}) obteve $\text{F1}=0{,}7643$ ($\text{AUC-PR}=0{,}8222$) e o pico no teste foi $\text{F1}=0{,}7758$ (\texttt{svd\_all\_compact} + \texttt{XGBoost R2}). O diagnóstico identificou três ajustes metodológicos imediatamente implementados: (i) fixação da banda \texttt{0,5--40,0 Hz} (\texttt{FORCAR\_BANDA\_FILTRO = "cheby2\_0.5\_40"}), (ii) fixação da janela de batimento em $233$ amostras (\texttt{FORCAR\_WIN\_MODE = "fixa"}) e (iii) calibração do limiar $\tau^* \in [0{,}05;\,0{,}95]$ estritamente na validação (\texttt{ENABLE\_THRESHOLD\_CALIBRATION\_VAL = True}).
+    \item \textbf{Rodada 4 (\texttt{DII}, $K=1$, 70/15/15 ajustada):} Com os 3 ajustes ativos ($6.825$ treino / $1.455$ val / $1.456$ teste; extração Fases~2+3 em \textbf{$10{,}88\,\text{s}$}; $r^*=17$), o F1 de teste saltou $+5{,}08$ a $+5{,}28$ p.p., alcançando \textbf{$\text{F1}=0{,}8266$} (\texttt{XGBoost R2}, eleito pela validação, $\tau^*=0{,}510 \rightarrow 0{,}8253$, $\text{AUC-PR}=0{,}8661$, $\text{AUC-ROC}=0{,}9760$, $\text{MCC}=0{,}8093$) e \textbf{$\text{F1}=0{,}8286$ / $\text{AUC-PR}=0{,}8849$} (\texttt{LightGBM R2}) em \texttt{k\_rri\_svd\_all\_compact} ($42$ atributos).
+    \item \textbf{Rodada 5 (\texttt{DII + V1}, $K=2$, MLSVD, 70/15/15 ajustada):} Executada com \texttt{PESQUISA\_LEADS="DII,V1"} ($6.830$ treino / $1.458$ val / $1.456$ teste; $9.744$ válidos = $97{,}44\%$; extração Fases~2+3 em \textbf{$19{,}17\,\text{s}$}), ativando automaticamente a MLSVD (Eq.~\ref{eq:mlsvd}--\ref{eq:proj_mlsvd}) com $\text{rank}=(2,16,16)$ ($r^*=16$, $\mathbf{B}\in\mathbb{R}^{466\times 16}$, $290{,}57\,\text{s}$ na Fase~5). Estabeleceu os \textbf{novos recordes absolutos do projeto}: \textbf{$\text{F1}=0{,}8459$}, \textbf{$\text{MCC}=0{,}8296$}, $\text{Sens}=84{,}29\%$ e $\text{Espec}=98{,}40\%$ em \texttt{k\_rri\_svd\_all\_compact} ($79$ atr.) + \texttt{LightGBM R1} ($19{,}35\,\text{s}$ ponta a ponta), e \textbf{$\text{AUC-PR}=0{,}8906$}, \textbf{$\text{AUC-ROC}=0{,}9822$} e \textbf{$\text{F1 cal.}=0{,}8440$} ($\tau^*=0{,}390$) com \texttt{XGBoost R2} eleito pela validação.
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Comparativo direto sob o protocolo \texttt{70/15/15} ajustado ($n_{\text{teste}}=1.456$; $140$ FA; vazamento $=0$): canal único (\texttt{DII}) vs. multi-derivação (\texttt{DII + V1}, MLSVD).}
+\label{tab:comparativo_70_15_15}
+\scriptsize
+\begin{tabularx}{\textwidth}{@{}lccc@{}}
+\toprule
+\textbf{Cenário / Métrica no Conjunto de Teste Isolado} & \textbf{Rodada 4: \texttt{DII} ($K=1$)} & \textbf{Rodada 5: \texttt{DII + V1} ($K=2$)} & \textbf{Diferença ($K=2$ vs. $K=1$)} \\
+\midrule
+Melhor F1 Absoluto (\texttt{k\_rri\_svd\_all\_compact}) & $0{,}8286$ (LGBM R2, 42 atr.) & \textbf{0,8459} (LGBM R1, 79 atr.) & \textbf{+1,73 p.p.} \\
+Eleito pela Validação (R2 \texttt{GridSearchCV}, XGBoost) & $0{,}8266$ ($\tau^*=0{,}510$: $0{,}8253$) & \textbf{0,8417} ($\tau^*=0{,}390$: \textbf{0,8440}) & \textbf{+1,51 a +1,87 p.p.} \\
+Melhor AUC-PR / AUC-ROC no Teste & $0{,}8849$ / $0{,}9760$ & \textbf{0,8906} / \textbf{0,9822} & \textbf{+0,57 / +0,62 p.p.} \\
+Melhor MCC no Teste & $0{,}8093$ (XGBoost R2) & \textbf{0,8296} (LightGBM R1) & \textbf{+2,03 p.p.} \\
+Morfologia Pura s/ RRIs (\texttt{svd\_all\_compact}) & $0{,}7958$ (37 atr., XGB R2) & \textbf{0,8413} (74 atr., LGBM R2) & \textbf{+4,55 p.p.} \\
+Melhor Geirnaert 2018 (\texttt{g4} / \texttt{g6}) & \textbf{0,7879} (\texttt{g4}, $r^*=17$) & $0{,}7732$ (\texttt{g6}) / $0{,}7551$ (\texttt{g4}, $r^*=16$) & $-1{,}47$ a $-3{,}28$ p.p. \\
+Extração Fases 2+3 / Fase 5 Geirnaert & \textbf{10,88 s} / \textbf{145,57 s} & $19{,}17\,\text{s}$ / $290{,}57\,\text{s}$ & $1{,}8\times$ / $2{,}0\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{notebox}[Achado Científico: SVD Local (ASVC) vs. MLSVD em $K=2$]
+Na Rodada~5 (\texttt{DII + V1}), \texttt{V1\_asvc\_res\_aa\_band\_ratio} alcançou $|r_{\text{rb}}|=0{,}8134$ no teste U de Mann-Whitney e concentrou \textbf{$24{,}33\%$ do \emph{Gain}} no XGBoost 10-Fold, elevando a morfologia pura do Método~A para $\text{F1}=0{,}8413$ ($+4{,}55$ p.p. sobre \texttt{DII}). Em contrapartida, a MLSVD global de Geirnaert ($\text{rank}=(2,16,16)$) ficou abaixo do SVD 1-canal ($0{,}7551\text{--}0{,}7732$ vs. $0{,}7879$), pois projetar o dobro de amostras ($466$ vs. $233$) em $16$ modos globais dominados pela energia do QRS dilui a variância atrial fina de \texttt{V1} --- enquanto o cancelamento ventricular local (ASVC) por derivação isola diretamente a banda de ondas $f$ ($3\text{--}9\,\text{Hz}$).
+\end{notebox}
 
 \end{document}

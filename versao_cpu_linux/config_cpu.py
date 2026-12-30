@@ -12,9 +12,15 @@ from __future__ import annotations
 
 import os
 import re
-import resource
+import platform
+import psutil
 from pathlib import Path
 from typing import List, Tuple
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import torch
 
@@ -110,44 +116,28 @@ CPU_THREADS = int(os.environ.get("PESQUISA_CPU_THREADS", os.cpu_count() or 4))
 _INTEROP_CONFIGURED = False
 
 
-def _ler_info_cpu_ram_linux() -> Tuple[str, float, float]:
-    """Lê modelo da CPU e RAM (total e disponível em GB) via /proc no Linux."""
-    cpu_model = "CPU Linux"
-    ram_total_gb = 0.0
-    ram_avail_gb = 0.0
 
-    cpuinfo = Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.lower().startswith("model name"):
-                partes = line.split(":", 1)
-                if len(partes) == 2 and partes[1].strip():
-                    cpu_model = partes[1].strip()
-                    break
+def _ler_info_cpu_ram() -> Tuple[str, float, float]:
+    """Obtém modelo da CPU e RAM total/disponível em Windows ou Linux."""
+    cpu_model = platform.processor() or platform.machine() or "CPU"
+    memoria = psutil.virtual_memory()
 
-    meminfo = Path("/proc/meminfo")
-    if meminfo.exists():
-        valores_kb = {}
-        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ":" in line:
-                k, v = line.split(":", 1)
-                toks = v.strip().split()
-                if toks and toks[0].isdigit():
-                    valores_kb[k.strip()] = int(toks[0])
-        ram_total_gb = valores_kb.get("MemTotal", 0) / (1024 ** 2)
-        ram_avail_gb = valores_kb.get("MemAvailable", 0) / (1024 ** 2)
+    ram_total_gb = memoria.total / (1024 ** 3)
+    ram_avail_gb = memoria.available / (1024 ** 3)
 
     return cpu_model, ram_total_gb, ram_avail_gb
 
 
 def configurar_cpu(seed: int = 42, extra_info: str = "") -> Tuple[torch.device, int]:
     """
-    Configura o PyTorch e bibliotecas numéricas para usar exclusivamente a CPU
-    com paralelismo multi-core no Linux (sem depender de GPU/CUDA).
+    Configura o PyTorch para usar exclusivamente CPU,
+    com paralelismo multicore em Windows ou Linux.
     """
     global _INTEROP_CONFIGURED
+
     torch.manual_seed(seed)
     torch.set_num_threads(CPU_THREADS)
+
     if not _INTEROP_CONFIGURED:
         try:
             torch.set_num_interop_threads(max(1, min(4, CPU_THREADS // 2)))
@@ -156,29 +146,42 @@ def configurar_cpu(seed: int = 42, extra_info: str = "") -> Tuple[torch.device, 
         _INTEROP_CONFIGURED = True
 
     device = torch.device("cpu")
-    cpu_model, ram_tot, ram_avail = _ler_info_cpu_ram_linux()
+    cpu_model, ram_tot, ram_avail = _ler_info_cpu_ram()
+
     sufixo = f" | {extra_info}" if extra_info else ""
+
     print(
         f"[CPU ATIVA] {cpu_model} | Threads: {torch.get_num_threads()}/{os.cpu_count()} "
         f"| RAM disp./total: {ram_avail:.1f}/{ram_tot:.1f} GB "
         f"| PyTorch: {torch.__version__}{sufixo}"
     )
+
     return device, CPU_THREADS
 
 
 def medir_ram_atual_mb() -> float:
-    """Retorna a memória RAM residente atual (VmRSS) do processo em MB no Linux."""
-    status_path = Path("/proc/self/status")
-    if status_path.exists():
-        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if line.startswith("VmRSS:"):
-                partes = line.split()
-                if len(partes) >= 2 and partes[1].isdigit():
-                    return int(partes[1]) / 1024.0
-    return medir_ram_pico_mb()
+    """Retorna a memória residente atual do processo em MB."""
+    import os
+    import psutil
+
+    processo = psutil.Process(os.getpid())
+    return processo.memory_info().rss / (1024 ** 2)
 
 
 def medir_ram_pico_mb() -> float:
-    """Retorna o pico histórico de memória RAM residente (ru_maxrss) do processo em MB."""
-    # No Linux, ru_maxrss é reportado em KiB
-    return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
+    """Retorna o pico histórico de memória residente em MB."""
+    import os
+    import psutil
+
+    processo = psutil.Process(os.getpid())
+    info = processo.memory_info()
+
+    if os.name == "nt":
+        return info.peak_wset / (1024 ** 2)
+
+    # Preserva o método original no Linux.
+    import resource
+    return float(
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    ) / 1024.0
+

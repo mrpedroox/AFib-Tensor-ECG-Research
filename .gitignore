@@ -14,6 +14,9 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # ======================================================
 # Base de dados CODE-15% (~8,5 GB) - NAO versionar
@@ -43,6 +46,7 @@ pipeline_resultados/
 # ======================================================
 referencias/*.pdf
 scripts-windows-vic/*.pdf
+/TCC*.pdf
 
 # ======================================================
 # Arquivos de editor / sistema operacional
@@ -58,5 +62,46 @@ Thumbs.db
 # Logs e temporários
 # ======================================================
 *.log
+*.hdf5.tmp
+*.npz.tmp
+*.tmp
 tmp/
 temp/
+# ======================================================
+# Backups de rodadas do pipeline (evita subir pastas copiadas)
+# ======================================================
+versao_cpu_linux/pipeline_resultados*/
+pipeline_resultados*/
+versao_cpu_linux/backup_*/
+backup_*/
+
+# ======================================================
+# Artefatos auxiliares de compilação LaTeX (.tex)
+# ======================================================
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.out
+*.synctex.gz
+*.toc
+
+# ======================================================
+# Checkpoints PyTorch / variáveis locais
+# ======================================================
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+.env
+.env.*
+
+# ======================================================
+# Temporários do Windows e arquivos de trava do PowerPoint (.pptx)
+# ======================================================
+~$*
+desktop.ini
